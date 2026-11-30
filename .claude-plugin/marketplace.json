@@ -1,0 +1,5 @@
+{
+  "name": "turn-progress",
+  "owner": { "name": "Lee Doty" },
+  "plugins": [{ "name": "turn-progress", "source": "./" }]
+}

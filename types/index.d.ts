@@ -1,0 +1,22 @@
+export type Count = { name: string; done: number; total: number; startedAt: number }
+export type PlanItem = { content: string; status: string }
+export type Run = {
+  startedAt: number
+  lastEventAt: number
+  tools: number
+  fails: number
+  failedStep: string | null
+  step: string
+  plan: PlanItem[]
+  count: Count | null
+  claimEndsAt: number | null
+  tokens: number
+  usd0: number | null
+  usd: number | null
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'turn-progress': { run: Run | null; now: number }
+  }
+}
