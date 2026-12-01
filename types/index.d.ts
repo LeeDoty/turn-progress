@@ -12,16 +12,31 @@ export type Run = {
   claimEndsAt: number | null
   claimMs: number | null
   claimAt: number | null
-  agentsSpawned: number
-  agentsDone: number
-  agentsFailed: number
   tokens: number
   usd0: number | null
   usd: number | null
 }
+export type AgentStatus = 'running' | 'completed' | 'failed' | 'stopped'
+export type AgentRow = {
+  id: string
+  name: string
+  type: string
+  status: AgentStatus
+  startedAt: number
+  endedAt: number | null
+  tokens: number
+  usd: number
+}
+export type Job = { startedAt: number; endedAt: number | null }
 
 declare module 'claude-code' {
   interface PluginState {
-    'turn-progress': { run: Run | null; now: number }
+    'turn-progress': {
+      run: Shaped<Run | null>
+      now: number
+      agents: Shaped<AgentRow[]>
+      job: Shaped<Job | null>
+      expanded: boolean
+    }
   }
 }

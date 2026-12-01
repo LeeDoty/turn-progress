@@ -13,6 +13,7 @@ A Claude Code mod that shows a live, terse progress bar for every turn while Cla
 - **Calibration**: each estimate/actual ratio is kept across sessions (last 30). Once three exist, the ETA adds the corrected figure, e.g. `~2m (×1.6 → ~3m12s)`.
 - **Counts**: `claude-progress` count, else task-list steps done; `agents 2/3` for background subagents finished vs spawned (failures marked).
 - **Tokens and cost** for the turn.
+- **Subagents**: click the bar to open a list of helpers in place: each one's status, duration, tokens and approximate cost, plus a "Whole job" total. **Open in pane ⇥** moves that list to the side pane, where it stays after the turn ends. Per-helper cost is the session's cost shared out by each stream's token weight, so it is an estimate.
 - **States**: cyan `⟳` running; amber `⏸` after 60 s with no event; red `✗ <step>` when a tool call fails (clears on the next success).
 - **On finish**: a toast such as `✓ 3m12s · 41 tools · 180k tok · $0.92 · 2 ✗` that stays until clicked.
 
