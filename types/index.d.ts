@@ -10,6 +10,11 @@ export type Run = {
   plan: PlanItem[]
   count: Count | null
   claimEndsAt: number | null
+  claimMs: number | null
+  claimAt: number | null
+  agentsSpawned: number
+  agentsDone: number
+  agentsFailed: number
   tokens: number
   usd0: number | null
   usd: number | null

@@ -9,7 +9,9 @@ A Claude Code mod that shows a live, terse progress bar for every turn while Cla
 - **Elapsed** wall clock for the turn.
 - **ETA**, best source available: an estimate Claude states in its own text ("~3 min", "takes 90s"), then `claude-progress` counts, then task-list pace. Omitted when there is none.
 - **Step**: the active task-list item plus the current tool's description.
-- **Counts**: `claude-progress` count, else task-list steps done.
+- **Estimate vs actual**: past Claude's stated estimate the bar shows `est 3m · +39% over`; the finish toast shows `est 3m → 4m10s (×1.4)`.
+- **Calibration**: each estimate/actual ratio is kept across sessions (last 30). Once three exist, the ETA adds the corrected figure, e.g. `~2m (×1.6 → ~3m12s)`.
+- **Counts**: `claude-progress` count, else task-list steps done; `agents 2/3` for background subagents finished vs spawned (failures marked).
 - **Tokens and cost** for the turn.
 - **States**: cyan `⟳` running; amber `⏸` after 60 s with no event; red `✗ <step>` when a tool call fails (clears on the next success).
 - **On finish**: a toast such as `✓ 3m12s · 41 tools · 180k tok · $0.92 · 2 ✗` that stays until clicked.

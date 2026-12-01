@@ -48,9 +48,35 @@ const progressOf = (cmd: string, prev: Count | null, now: number): Count | null 
   return base
 }
 
+// Calibration: how long turns actually ran against Claude's stated estimates,
+// kept across sessions in $.store. factor = median(actual / stated).
+const CALIB_KEY = 'calibration'
+const CALIB_MAX = 30
+let factor: number | null = null
+const median = (xs: number[]): number => {
+  const s = [...xs].sort((a, b) => a - b)
+  const m = Math.floor(s.length / 2)
+  const hi = s[m] ?? 1
+  return s.length % 2 ? hi : ((s[m - 1] ?? hi) + hi) / 2
+}
+const ratiosOf = (v: unknown): number[] =>
+  Array.isArray(v) ? v.filter((x): x is number => typeof x === 'number' && isFinite(x) && x > 0) : []
+
 // best available: Claude's stated estimate > progress counts > task-list pace
 const eta = (r: Run, now: number): string | null => {
-  if (r.claimEndsAt !== null && r.claimEndsAt > now) return `~${fmt(r.claimEndsAt - now)}`
+  if (r.claimMs !== null && r.claimAt !== null) {
+    const ran = now - r.claimAt
+    if (ran <= r.claimMs) {
+      const left = `~${fmt(r.claimMs - ran)}`
+      if (factor !== null && Math.abs(factor - 1) >= 0.1 && (factor > 1 || ran < r.claimMs * factor)) {
+        const corrected = Math.max(0, r.claimMs * factor - ran)
+        return `${left} (×${factor.toFixed(1)} → ~${fmt(corrected)})`
+      }
+      return left
+    }
+    // past the stated estimate: show estimate vs actual
+    return `est ${fmt(r.claimMs)} · +${Math.round((ran / r.claimMs - 1) * 100)}% over`
+  }
   const c = r.count
   if (c && c.total > 0 && c.done > 0 && c.done < c.total) {
     return `~${fmt(((now - c.startedAt) / c.done) * (c.total - c.done))}`
@@ -90,6 +116,27 @@ export const register: Register = on => {
   let ticker: { cancel: () => void } | null = null
   let lastUsd: number | null = null
 
+  on('session.start', async ($, e, next) => {
+    const xs = ratiosOf(await $.store.get(CALIB_KEY).catch(() => null))
+    factor = xs.length >= 3 ? median(xs) : null
+    return next(e)
+  })
+
+  on('agent.report', async ($, e, next) => {
+    const failed = e.status !== 'completed'
+    await update($, runA, r =>
+      r
+        ? {
+            ...r,
+            agentsDone: r.agentsDone + 1,
+            agentsFailed: r.agentsFailed + (failed ? 1 : 0),
+            lastEventAt: Math.max(r.lastEventAt, Date.now()),
+          }
+        : r,
+    ).catch(() => undefined)
+    return next(e)
+  })
+
   on('session.measure', async ($, e, next) => {
     const usd = e.cost?.usd
     if (usd !== undefined) {
@@ -104,7 +151,8 @@ export const register: Register = on => {
     const now = await $.clock.now()
     const run: Run = {
       startedAt: now, lastEventAt: now, tools: 0, fails: 0, failedStep: null,
-      step: 'thinking', plan: [], count: null, claimEndsAt: null,
+      step: 'thinking', plan: [], count: null, claimEndsAt: null, claimMs: null, claimAt: null,
+      agentsSpawned: 0, agentsDone: 0, agentsFailed: 0,
       tokens: 0, usd0: lastUsd, usd: lastUsd,
     }
     await update($, runA, () => run)
@@ -130,7 +178,7 @@ export const register: Register = on => {
         if (ms !== null) {
           text = ''
           const now = await $.clock.now()
-          await update($, runA, r => (r ? { ...r, claimEndsAt: now + ms, lastEventAt: now } : r))
+          await update($, runA, r => (r ? { ...r, claimEndsAt: now + ms, claimMs: ms, claimAt: now, lastEventAt: now } : r))
         } else if (text.length > 400) {
           text = text.slice(-120)
         }
@@ -165,7 +213,8 @@ export const register: Register = on => {
       const step =
         isMain && e.tool !== PLAN_TOOL ? (active ? `${active} › ${clip(label, 30)}` : clip(label))
         : active ?? r.step
-      return { ...r, plan, count, step, tools: r.tools + 1, lastEventAt: t0 }
+      const agentsSpawned = r.agentsSpawned + (isMain && e.tool === 'Agent' ? 1 : 0)
+      return { ...r, plan, count, step, agentsSpawned, tools: r.tools + 1, lastEventAt: t0 }
     }).catch(() => undefined)
 
     const res = await next(e)
@@ -196,6 +245,18 @@ export const register: Register = on => {
       if (tok) parts.push(`${k(tok)} tok`)
       if (r.usd !== null && r.usd0 !== null && r.usd > r.usd0) parts.push(`$${(r.usd - r.usd0).toFixed(2)}`)
       if (r.fails) parts.push(`${r.fails} ✗`)
+      // estimate vs actual, and record it for calibration
+      if (r.claimMs !== null && r.claimAt !== null && !e.isAborted) {
+        const actual = (await $.clock.now()) - r.claimAt
+        const ratio = actual / r.claimMs
+        parts.push(`est ${fmt(r.claimMs)} → ${fmt(actual)} (×${ratio.toFixed(1)})`)
+        if (ratio > 0.05 && ratio < 20) {
+          const xs = [...ratiosOf(await $.store.get(CALIB_KEY).catch(() => null)), ratio].slice(-CALIB_MAX)
+          await $.store.set(CALIB_KEY, xs).catch(() => undefined)
+          factor = xs.length >= 3 ? median(xs) : null
+        }
+      }
+      if (r.agentsSpawned) parts.push(`agents ${Math.min(r.agentsDone, r.agentsSpawned)}/${r.agentsSpawned}`)
       // stays until clicked
       $.ui.toast(parts.join(' · '), { timeoutMs: 24 * 3_600_000 })
     }
@@ -227,6 +288,10 @@ export const register: Register = on => {
     bits.push(clip(r.step, 56))
     if (c && c.total > 0) bits.push(`${c.name} ${k(c.done)}/${k(c.total)}`)
     else if (r.plan.length) bits.push(`${done}/${r.plan.length}`)
+    if (r.agentsSpawned) {
+      const fin = Math.min(r.agentsDone, r.agentsSpawned)
+      bits.push(`agents ${fin}/${r.agentsSpawned}${r.agentsFailed ? ` (${r.agentsFailed}✗)` : ''}`)
+    }
     if (r.tokens) bits.push(`${k(r.tokens)} tok`)
     if (r.usd !== null && r.usd0 !== null && r.usd > r.usd0) bits.push(`$${(r.usd - r.usd0).toFixed(2)}`)
 
