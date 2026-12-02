@@ -28,15 +28,45 @@ export type AgentRow = {
   usd: number
 }
 export type Job = { startedAt: number; endedAt: number | null }
+// one status file written by a script (tools/progress.py): <status dir>/<slug>.json
+export type StatusState = 'running' | 'waiting' | 'done' | 'fail'
+export type StatusBar = {
+  file: string
+  name: string
+  done: number
+  total: number
+  detail: string
+  state: StatusState
+  startedAt: number
+  updatedAt: number
+  paceDone: number
+  paceAt: number
+  resetAt: number | null
+}
+
+// one rate-limit window as the last response reported it
+export type RateRow = { kind: string; percent: number; resetsAt: number | null }
+// what the usage line draws: context, compaction point, limits, cache warmth
+export type UsageInfo = {
+  ctxTokens: number | null
+  window: number
+  compactAt: number | null
+  rates: RateRow[]
+  lastResponseAt: number | null
+  cacheTtlMs: number
+  alerted: string[]
+}
 
 declare module 'claude-code' {
   interface PluginState {
     'turn-progress': {
+      usage: Shaped<UsageInfo | null>
       run: Shaped<Run | null>
       now: number
       agents: Shaped<AgentRow[]>
       job: Shaped<Job | null>
       expanded: boolean
+      status: Shaped<StatusBar[]>
     }
   }
 }

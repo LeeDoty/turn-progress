@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { ElementTable, EngineInterface, Register } from 'claude-code'
 
-import type { AgentRow, Count, Job, PlanItem, Run } from '../types'
+import type { AgentRow, Count, Job, PlanItem, RateRow, Run, StatusBar, StatusState, UsageInfo } from '../types'
 
 // shape tags: bump when a stored value's fields change, so an older one is declined
 const runA = atom({ plugin: 'turn-progress', key: 'run' } as const, null, { shape: 'run-2' })
@@ -9,6 +9,92 @@ const nowA = atom({ plugin: 'turn-progress', key: 'now' } as const, 0)
 const agentsA = atom({ plugin: 'turn-progress', key: 'agents' } as const, [], { shape: 'agents-1' })
 const jobA = atom({ plugin: 'turn-progress', key: 'job' } as const, null, { shape: 'job-1' })
 const expandedA = atom({ plugin: 'turn-progress', key: 'expanded' } as const, false)
+const statusA = atom({ plugin: 'turn-progress', key: 'status' } as const, [], { shape: 'status-1' })
+const usageA = atom({ plugin: 'turn-progress', key: 'usage' } as const, null, { shape: 'usage-1' })
+
+// ---- usage (context, compaction point, rate limits, cache warmth) ----
+const WARN = 80
+const ALARM = 95
+const ALERT_AT = 90
+const WEEK_SHOW = 80
+const usageTone = (pct: number): 'yellow' | 'red' | undefined =>
+  pct >= ALARM ? 'red' : pct >= WARN ? 'yellow' : undefined
+const tok = (n: number): string =>
+  n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}K` : String(n)
+const clock12 = (ms: number): string => {
+  const d = new Date(ms)
+  const h = d.getHours()
+  return `${h % 12 || 12}:${String(d.getMinutes()).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`
+}
+const ctxPercent = (u: UsageInfo): number | null =>
+  u.ctxTokens === null ? null : Math.round((u.ctxTokens / (u.compactAt ?? u.window)) * 100)
+// the compaction point: the window measured against, less the compaction reserve
+const compactAtOf = (b: { rawMaxTokens: number; categories: { kind: string; tokens: number }[] } | undefined): number | null => {
+  if (!b) return null
+  const reserve = b.categories.filter(c => c.kind === 'buffer').reduce((s, c) => s + c.tokens, 0)
+  return b.rawMaxTokens - reserve > 0 ? b.rawMaxTokens - reserve : null
+}
+const ratesOf = (xs: readonly { kind: string; percentUsed: number; resetsAt?: string }[]): RateRow[] =>
+  xs.map(x => ({
+    kind: x.kind,
+    percent: x.percentUsed,
+    resetsAt: x.resetsAt ? Date.parse(x.resetsAt) || null : null,
+  }))
+const freshUsage = (): UsageInfo => ({
+  ctxTokens: null, window: 0, compactAt: null, rates: [], lastResponseAt: null, cacheTtlMs: 300_000, alerted: [],
+})
+
+// figures that cross ALERT_AT for the first time (re-armed once they fall below WARN)
+const alertsFor = (u: UsageInfo): { fire: string[]; alerted: string[] } => {
+  const level: Record<string, number | null> = { ctx: ctxPercent(u) }
+  for (const r of u.rates) level[r.kind] = r.percent
+  const fire: string[] = []
+  let alerted = u.alerted.filter(k => (level[k] ?? 0) >= WARN)
+  for (const [k, v] of Object.entries(level)) {
+    if (v !== null && v >= ALERT_AT && !alerted.includes(k)) {
+      fire.push(k)
+      alerted = [...alerted, k]
+    }
+  }
+  return { fire, alerted }
+}
+const alertText = (k: string, u: UsageInfo): string => {
+  if (k === 'ctx') return `Context at ${ctxPercent(u)}% of the compaction point`
+  const r = u.rates.find(x => x.kind === k)
+  const name = k === 'five_hour' ? '5-hour limit' : k === 'seven_day' ? 'Weekly limit' : `${k} limit`
+  return `${name} at ${Math.round(r?.percent ?? 0)}%${r?.resetsAt ? `, resets ${clock12(r.resetsAt)}` : ''}`
+}
+
+type Seg = { text: string; color?: 'yellow' | 'red' }
+const usageSegs = (u: UsageInfo, now: number): Seg[] => {
+  const segs: Seg[] = []
+  const pct = ctxPercent(u)
+  if (pct !== null && u.ctxTokens !== null) {
+    const nums = u.compactAt
+      ? `(${tok(u.ctxTokens)} / ${tok(u.compactAt)} max ${tok(u.window)})`
+      : `(${tok(u.ctxTokens)} max ${tok(u.window)})`
+    segs.push({ text: `ctx ${pct}%${u.compactAt ? ' to compact' : ''} ${nums}`, color: usageTone(pct) })
+  }
+  const five = u.rates.find(r => r.kind === 'five_hour')
+  if (five) {
+    segs.push({
+      text: `5h ${Math.round(five.percent)}%${five.resetsAt ? ` → ${clock12(five.resetsAt)}` : ''}`,
+      color: usageTone(five.percent),
+    })
+  }
+  const week = u.rates.find(r => r.kind === 'seven_day')
+  if (week && week.percent >= WEEK_SHOW) segs.push({ text: `wk ${Math.round(week.percent)}%`, color: usageTone(week.percent) })
+  for (const r of u.rates) {
+    if (r.kind !== 'five_hour' && r.kind !== 'seven_day') {
+      segs.push({ text: `${r.kind} ${Math.round(r.percent)}%`, color: usageTone(r.percent) })
+    }
+  }
+  if (u.lastResponseAt !== null) {
+    const left = u.cacheTtlMs - (now - u.lastResponseAt)
+    segs.push(left > 0 ? { text: `warm ${left >= 60_000 ? `${Math.floor(left / 60_000)}m` : `${Math.ceil(left / 1000)}s`}` } : { text: 'cold' })
+  }
+  return segs
+}
 
 const STALL_MS = 60_000
 const PLAN_TOOL = 'mcp__ccd_turn__update_plan'
@@ -137,6 +223,142 @@ function stopTicker(): void {
   ticker = null
 }
 
+// ---- status files: bars a SCRIPT reports (tools/progress.py) ----
+// Each named bar is one JSON file, <CLAUDE_STATUS_DIR or ~/.claude/turn-progress/status>/<slug>.json,
+// replaced atomically by its writer; polled every 2 s. CLAUDE_STATUS_DIR=off turns it off.
+const POLL_MS = 2000
+const RUN_FRESH_MS = 10 * 60_000 // a running bar not updated for this long is gone
+const DONE_SHOW_MS = 2 * 60_000
+const FAIL_SHOW_MS = 10 * 60_000
+const WAIT_GRACE_MS = 15 * 60_000 // a waiting bar outlives its reset by this much
+const WAIT_MAX_MS = 6 * 3_600_000 // a waiting bar with no reset time
+const STATES: StatusState[] = ['running', 'waiting', 'done', 'fail']
+
+const num = (v: unknown, d = 0): number => (typeof v === 'number' && isFinite(v) ? v : d)
+const barOf = (file: string, v: unknown): StatusBar | null => {
+  if (!v || typeof v !== 'object') return null
+  const o = v as Record<string, unknown>
+  const state = STATES.find(x => x === o.state)
+  if (!state) return null
+  const updatedAt = num(o.updatedAt)
+  const startedAt = num(o.startedAt, updatedAt)
+  return {
+    file,
+    name: typeof o.name === 'string' ? o.name : file.replace(/\.json$/, ''),
+    done: num(o.done),
+    total: num(o.total),
+    detail: typeof o.detail === 'string' ? o.detail : '',
+    state,
+    startedAt,
+    updatedAt,
+    paceDone: num(o.paceDone),
+    paceAt: num(o.paceAt, startedAt),
+    resetAt: typeof o.resetAt === 'number' ? o.resetAt : null,
+  }
+}
+const isShown = (b: StatusBar, now: number): boolean => {
+  const age = now - b.updatedAt
+  switch (b.state) {
+    case 'running': return age < RUN_FRESH_MS
+    case 'waiting': return b.resetAt !== null ? now < b.resetAt + WAIT_GRACE_MS : age < WAIT_MAX_MS
+    case 'done': return age < DONE_SHOW_MS
+    case 'fail': return age < FAIL_SHOW_MS
+  }
+}
+const clockOf = (ms: number): string => {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+const statusEta = (b: StatusBar, now: number): string | null => {
+  const did = b.done - b.paceDone
+  if (b.total <= 0 || did <= 0 || b.done >= b.total) return null
+  return `~${fmt(((now - b.paceAt) / did) * (b.total - b.done))} left`
+}
+type Tone = 'cyan' | 'yellow' | 'green' | 'red'
+const statusLine = (b: StatusBar, now: number): { glyph: string; color: Tone; bar: string; text: string } => {
+  const frac = b.total > 0 ? Math.min(1, b.done / b.total) : null
+  const filled = frac === null ? 0 : Math.round(frac * 10)
+  const bar = frac === null ? '' : `${'█'.repeat(filled)}${'░'.repeat(10 - filled)} `
+  const bits = [b.name]
+  if (b.total > 0) bits.push(`${k(b.done)}/${k(b.total)}`)
+  else if (b.done > 0) bits.push(String(b.done))
+  if (b.state === 'waiting') {
+    bits.push(b.resetAt !== null ? `waiting · resets ${clockOf(b.resetAt)} (in ${fmt(b.resetAt - now)})` : 'waiting')
+    if (b.detail) bits.push(clip(b.detail, 40))
+    return { glyph: '⏸', color: 'yellow', bar, text: bits.join(' · ') }
+  }
+  if (b.state === 'done') {
+    bits.push(`done in ${fmt(b.updatedAt - b.startedAt)}`)
+    if (b.detail) bits.push(clip(b.detail, 40))
+    return { glyph: '✓', color: 'green', bar, text: bits.join(' · ') }
+  }
+  if (b.state === 'fail') {
+    bits.push(`failed${b.detail ? `: ${clip(b.detail, 48)}` : ''}`)
+    return { glyph: '✗', color: 'red', bar, text: bits.join(' · ') }
+  }
+  if (b.detail) bits.push(clip(b.detail, 48))
+  const left = statusEta(b, now)
+  if (left) bits.push(left)
+  bits.push(fmt(now - b.startedAt))
+  const idle = now - b.updatedAt
+  const stalled = idle >= STALL_MS
+  if (stalled) bits.push(`${fmt(idle)} since update`)
+  return { glyph: stalled ? '⏸' : '⟳', color: stalled ? 'yellow' : 'cyan', bar, text: bits.join(' · ') }
+}
+
+let poller: { cancel: () => void } | null = null
+let polling = false
+let lastSeen = '[]'
+async function statusDir($: EngineInterface): Promise<string | null> {
+  const set = (await $.env.get('CLAUDE_STATUS_DIR').catch(() => undefined))?.trim()
+  if (set && set.toLowerCase() === 'off') return null
+  if (set) return set
+  // Python's ~ on Windows is USERPROFILE, elsewhere HOME: match the writer
+  const home =
+    (await $.env.get('USERPROFILE').catch(() => undefined)) ?? (await $.env.get('HOME').catch(() => undefined))
+  return home ? `${home.replace(/[\\/]+$/, '')}/.claude/turn-progress/status` : null
+}
+async function pollStatus($: EngineInterface): Promise<void> {
+  if (polling) return
+  polling = true
+  try {
+    const dir = await statusDir($)
+    const now = await $.clock.now()
+    const entries = dir ? await $.fs.list(dir).catch(() => []) : []
+    const bars: StatusBar[] = []
+    for (const f of entries) {
+      if (f.kind !== 'file' || !f.name.endsWith('.json') || f.name.startsWith('.')) continue
+      if (f.mtimeMs && now - f.mtimeMs > WAIT_MAX_MS) continue
+      const text = await $.fs.read(`${dir}/${f.name}`).catch(() => null)
+      if (typeof text !== 'string') continue
+      let parsed: unknown = null
+      try {
+        parsed = JSON.parse(text)
+      } catch {
+        continue
+      }
+      const b = barOf(f.name, parsed)
+      if (b && isShown(b, now)) bars.push(b)
+    }
+    bars.sort((a, b) => a.startedAt - b.startedAt || a.file.localeCompare(b.file))
+    const seen = JSON.stringify(bars)
+    if (seen !== lastSeen) {
+      lastSeen = seen
+      await update($, statusA, () => bars)
+    }
+    if (bars.length) await update($, nowA, () => now)
+  } catch {
+    // a status bar is decoration: never let it throw into the engine
+  } finally {
+    polling = false
+  }
+}
+function startPoller($: EngineInterface): void {
+  if (poller) return
+  void pollStatus($)
+  poller = $.clock.every(POLL_MS, () => void pollStatus($))
+}
+
 export const register: Register = on => {
   let lastUsd: number | null = null
   // price weight accrued per stream (main loop or agentId) since the last cost reading;
@@ -146,10 +368,41 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const xs = ratiosOf(await $.store.get(CALIB_KEY).catch(() => null))
     factor = xs.length >= 3 ? median(xs) : null
+    startPoller($)
+    // a slow clock so the idle usage line's cache countdown moves between turns
+    $.clock.every(30_000, () => {
+      if (!ticker) void $.clock.now().then(t => update($, nowA, () => t))
+    })
+    const first = await $.session.usage().catch(() => null)
+    if (first) {
+      await update($, usageA, u => ({
+        ...(u ?? freshUsage()),
+        ctxTokens: first.context.tokens ?? u?.ctxTokens ?? null,
+        window: first.context.window,
+        rates: ratesOf(first.rateLimits),
+      })).catch(() => undefined)
+    }
     return next(e)
   })
 
   on('session.measure', async ($, e, next) => {
+    // usage line: context, compaction point, limits; alerts on first crossing
+    const needBreakdown = e.changed.includes('context') || (await read($, usageA))?.compactAt == null
+    const b = needBreakdown
+      ? (await $.session.usage({ breakdown: 'summary' }).catch(() => null))?.context.breakdown
+      : undefined
+    const u0 = (await read($, usageA)) ?? freshUsage()
+    const u1: UsageInfo = {
+      ...u0,
+      ctxTokens: e.context.tokens ?? u0.ctxTokens,
+      window: e.context.window,
+      compactAt: compactAtOf(b) ?? u0.compactAt,
+      rates: e.rateLimits.length ? ratesOf(e.rateLimits) : u0.rates,
+    }
+    const { fire, alerted } = alertsFor(u1)
+    await update($, usageA, () => ({ ...u1, alerted })).catch(() => undefined)
+    for (const k of fire) $.ui.toast(alertText(k, u1), { timeoutMs: 30_000 })
+
     const usd = e.cost?.usd
     if (usd !== undefined) {
       const delta = lastUsd !== null ? usd - lastUsd : 0
@@ -256,6 +509,14 @@ export const register: Register = on => {
         pending.set(stream, (pending.get(stream) ?? 0) + weightOf(u))
         const now = await $.clock.now()
         if (main) {
+          // cache warmth: the lifetime this response wrote its cache under
+          const ttl = (u.ephemeral_1h_input_tokens ?? 0) > 0 ? 3_600_000
+            : (u.ephemeral_5m_input_tokens ?? 0) > 0 ? 300_000
+            : null
+          await update($, usageA, x => {
+            const base = x ?? freshUsage()
+            return { ...base, lastResponseAt: now, cacheTtlMs: ttl ?? base.cacheTtlMs }
+          }).catch(() => undefined)
           await update($, runA, r => (r ? { ...r, tokens: r.tokens + n, lastEventAt: now } : r))
         } else {
           await update($, agentsA, l => l.map(a => (a.id === stream ? { ...a, tokens: a.tokens + n } : a))).catch(() => undefined)
@@ -374,6 +635,22 @@ export const register: Register = on => {
     })
   }
 
+  const planRows = (el: El, plan: PlanItem[]) => {
+    const { Text } = el
+    return plan.map((p, i) => {
+      const m =
+        p.status === 'completed' ? { g: '✓', c: 'green' as const }
+        : p.status === 'in_progress' ? { g: '⟳', c: 'cyan' as const }
+        : { g: '·', c: undefined }
+      return (
+        <Text key={`plan-${i}`} dimColor={p.status === 'completed'}>
+          <Text color={m.c}>{m.g} </Text>
+          {p.content}
+        </Text>
+      )
+    })
+  }
+
   const jobLine = (agents: AgentRow[], job: Job | null, now: number): string => {
     const usd = agents.reduce((s, a) => s + a.usd, 0)
     const fin = agents.filter(a => a.status !== 'running').length
@@ -386,13 +663,49 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const r = await read($, runA)
     const agents = await read($, agentsA)
+    const status = await read($, statusA)
     const running = agents.some(a => a.status === 'running')
-    if (!r && !running) return next(e)
+    const usage = await read($, usageA)
+    const now = Math.max(await read($, nowA), r?.lastEventAt ?? 0)
+    const segs = usage ? usageSegs(usage, now) : []
+    if (!r && !running && !status.length && !segs.length) return next(e)
     const el = $.ui.resolve(e)
     const { Box, Text, Button } = el
     const expanded = await read($, expandedA)
     const job = await read($, jobA)
-    const now = Math.max(await read($, nowA), r?.lastEventAt ?? 0)
+    const usageRow = segs.length ? (
+      <Text key="usage" dimColor wrap="truncate-end">
+        {segs.map((s, i) => (
+          <Text key={`u-${i}`} color={s.color} dimColor={!s.color}>
+            {i ? ' · ' : ''}{s.text}
+          </Text>
+        ))}
+      </Text>
+    ) : null
+    // idle with nothing but usage: the slim borderless line
+    if (!r && !running && !status.length) return <Box paddingX={1}>{usageRow}</Box>
+    const statusRows = status.map(b => {
+      const l = statusLine(b, now)
+      return (
+        <Text key={`status-${b.file}`} wrap="truncate-end">
+          <Text color={l.color} bold>{l.glyph} </Text>
+          <Text color={l.color}>{l.bar}</Text>
+          <Text tabular>{l.text}</Text>
+        </Text>
+      )
+    })
+    if (!r && !running) {
+      const tone: Tone = status.some(b => b.state === 'fail') ? 'red'
+        : status.some(b => b.state === 'running') ? 'cyan'
+        : status.some(b => b.state === 'waiting') ? 'yellow'
+        : 'green'
+      return (
+        <Box flexDirection="column" borderStyle="round" borderColor={tone} paddingX={1}>
+          {statusRows}
+          {usageRow}
+        </Box>
+      )
+    }
 
     const stalled = r ? now - r.lastEventAt >= STALL_MS : false
     const color = r?.failedStep ? 'red' : stalled ? 'yellow' : 'cyan'
@@ -427,10 +740,9 @@ export const register: Register = on => {
 
     const toggle = () => update($, expandedA, x => !x)
     const openPane = async () => {
-      await $.ui.open({ id: PANE, title: 'Subagents' })
+      await $.ui.open({ id: PANE, title: 'Turn progress' })
       await update($, expandedA, () => false)
     }
-    const canExpand = agents.length > 0
 
     return (
       <Box flexDirection="column" borderStyle="round" borderColor={color} paddingX={1}>
@@ -438,13 +750,16 @@ export const register: Register = on => {
           <Text color={color} bold>{glyph} </Text>
           <Text color={color}>{bar}</Text>
           <Text tabular wrap="truncate-end">{bits.join(' · ')}</Text>
-          {canExpand && <Text dimColor> {expanded ? '▴' : '▾'}</Text>}
+          <Text dimColor> {expanded ? '▴' : '▾'}</Text>
         </Button>
-        {expanded && canExpand && (
-          <Box flexDirection="column" marginTop={1}>
-            {agentRows(el, agents, now)}
+        {usageRow}
+        {statusRows}
+        {expanded && (
+          <Box key="detail" flexDirection="column" marginTop={1}>
+            {planRows(el, r?.plan ?? [])}
+            {agents.length > 0 ? agentRows(el, agents, now) : <Text dimColor>No subagents this turn.</Text>}
             <Box marginTop={1} justifyContent="space-between">
-              <Text bold>{jobLine(agents, job, now)}</Text>
+              <Text bold>{agents.length > 0 ? jobLine(agents, job, now) : ''}</Text>
               <Button key="pane" label="Open in pane ⇥" onPress={openPane} />
             </Box>
           </Box>
@@ -474,6 +789,7 @@ export const register: Register = on => {
             {step && <Text dimColor>Now: {step}</Text>}
           </Box>
         )}
+        {r && r.plan.length > 0 && <Box flexDirection="column">{planRows(el, r.plan)}</Box>}
         {agents.length === 0 && <Text dimColor>No subagents in this job yet.</Text>}
         {agentRows(el, agents, now)}
         {agents.length > 0 && <Text bold>{jobLine(agents, job, now)}</Text>}

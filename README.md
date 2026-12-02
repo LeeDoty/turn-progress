@@ -13,8 +13,10 @@ A Claude Code mod that shows a live, terse progress bar for every turn while Cla
 - **Calibration**: each estimate/actual ratio is kept across sessions (last 30). Once three exist, the ETA adds the corrected figure, e.g. `~2m (×1.6 → ~3m12s)`.
 - **Counts**: `claude-progress` count, else task-list steps done; `agents 2/3` for background subagents finished vs spawned (failures marked).
 - **Tokens and cost** for the turn.
+- **Usage line** (dim, line 2 of the box; alone and borderless between turns): `ctx 46% to compact (183K / 400K max 1.0M) · 5h 36% → 1:30 PM · warm 52m`. Context is measured against the compaction point; the weekly limit appears only past 80%; cache warmth counts down from the last response's cache lifetime. Figures turn amber at 80% and red at 95%, and the first crossing of 90% raises one toast.
 - **Subagents**: click the bar to open a list of helpers in place: each one's status, duration, tokens and approximate cost, plus a "Whole job" total. **Open in pane ⇥** moves that list to the side pane, where it stays after the turn ends. Per-helper cost is the session's cost shared out by each stream's token weight, so it is an estimate.
 - **States**: cyan `⟳` running; amber `⏸` after 60 s with no event; red `✗ <step>` when a tool call fails (clears on the next success).
+- **Script bars**: a script anywhere can report a named bar by writing one JSON file per bar to `~/.claude/turn-progress/status/<name>.json` (or `$CLAUDE_STATUS_DIR`; `off` disables it), replaced atomically: `{name, done, total, detail, state, startedAt, updatedAt, paceDone?, paceAt?, resetAt?}`, with `state` one of `running`, `waiting`, `done`, `fail` and times in epoch ms. The mod polls that folder every 2 s and draws each bar with its count, detail and ETA from its own pace; a `waiting` bar shows when its `resetAt` comes. A running bar disappears 10 minutes after its last update, a `done` one after 2, a `fail` one after 10. These bars show between turns too, so a detached overnight run stays visible.
 - **On finish**: a toast such as `✓ 3m12s · 41 tools · 180k tok · $0.92 · 2 ✗` that stays until clicked.
 
 ## Install
@@ -38,4 +40,4 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 ## Limits
 
 - Claude's stated estimates are found by pattern matching, so a stray "about 5 minutes" in prose can set the ETA.
-- `claude-progress` counts are seen only when called directly in a Bash or PowerShell command, not from inside a script.
+- `claude-progress` counts are seen only when called directly in a Bash or PowerShell command; from inside a script, write a status file instead (see **Script bars**).
