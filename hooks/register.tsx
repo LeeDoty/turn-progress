@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { ElementTable, EngineInterface, Register } from 'claude-code'
 
-import type { AgentRow, Count, Job, Line, Peer, PlanItem, RateRow, Run, StatusBar, StatusState, UsageInfo } from '../types'
+import type { AgentRow, Count, Job, Last, Line, Peer, PlanItem, RateRow, Run, StatusBar, StatusState, UsageInfo } from '../types'
 
 // shape tags: bump when a stored value's fields change, so an older one is declined
 const runA = atom({ plugin: 'turn-progress', key: 'run' } as const, null, { shape: 'run-3' })
@@ -10,8 +10,10 @@ const agentsA = atom({ plugin: 'turn-progress', key: 'agents' } as const, [], { 
 const jobA = atom({ plugin: 'turn-progress', key: 'job' } as const, null, { shape: 'job-1' })
 const expandedA = atom({ plugin: 'turn-progress', key: 'expanded' } as const, false)
 const statusA = atom({ plugin: 'turn-progress', key: 'status' } as const, [], { shape: 'status-2' })
-// a bar hidden with ✕ stays hidden until its writer starts a new run (a new startedAt)
-const hiddenA = atom({ plugin: 'turn-progress', key: 'hidden' } as const, {} as Record<string, number>)
+// the box's one toggle: opened by each turn and by a new failure, closed when a turn ends
+const openA = atom({ plugin: 'turn-progress', key: 'open' } as const, false)
+// the last finished turn, kept so the box can be reopened on it until the next turn starts
+const lastA = atom({ plugin: 'turn-progress', key: 'last' } as const, null, { shape: 'last-1' })
 const usageA = atom({ plugin: 'turn-progress', key: 'usage' } as const, null, { shape: 'usage-1' })
 const meA = atom({ plugin: 'turn-progress', key: 'me' } as const, null as string | null)
 const peersA = atom({ plugin: 'turn-progress', key: 'peers' } as const, [], { shape: 'peers-1' })
@@ -419,6 +421,12 @@ let titleAt = 0
 let interactive = true
 // a peer file caught mid-write keeps its last good reading
 const peerCache = new Map<string, Peer>()
+// this session's bars seen during the current turn: the last interaction keeps them all,
+// even one that finished and expired before the turn did
+const turnBars = new Map<string, StatusBar>()
+// failures already announced (file:startedAt); null until the first poll has seeded it,
+// so a failure already on screen when a session starts does not pop the box open
+let failSeen: Set<string> | null = null
 
 async function statusDir($: EngineInterface): Promise<string | null> {
   const set = (await $.env.get('CLAUDE_STATUS_DIR').catch(() => undefined))?.trim()
@@ -522,6 +530,17 @@ async function pollStatus($: EngineInterface): Promise<void> {
       if (b && isShown(b, now)) bars.push(b)
     }
     bars.sort((a, b) => a.startedAt - b.startedAt || a.file.localeCompare(b.file))
+    if (await read($, runA)) for (const b of bars) if (isMine(b, me)) turnBars.set(b.file, b)
+    // a new failure in this session's bars, or in one pinned here, opens the box
+    const pins = await read($, pinsA)
+    const fails = bars
+      .filter(b => b.state === 'fail' && (isMine(b, me) || pins.includes(`bar:${b.file}`)))
+      .map(b => `${b.file}:${b.startedAt}`)
+    if (failSeen === null) failSeen = new Set(fails)
+    else if (fails.some(f => !failSeen!.has(f))) {
+      for (const f of fails) failSeen.add(f)
+      await update($, openA, () => true)
+    }
     const seen = JSON.stringify(bars)
     if (seen !== lastSeen) {
       lastSeen = seen
@@ -679,6 +698,10 @@ export const register: Register = on => {
     }
     await update($, runA, () => run)
     await update($, nowA, () => now)
+    // each turn opens the box and replaces the last interaction
+    await update($, openA, () => true)
+    await update($, lastA, () => null)
+    turnBars.clear()
     // a new job starts unless helpers from the last one are still working
     const agents = await read($, agentsA)
     if (!agents.some(a => a.status === 'running')) {
@@ -813,6 +836,17 @@ export const register: Register = on => {
       }
       // stays until clicked
       $.ui.toast(parts.join(' · '), { timeoutMs: 24 * 3_600_000 })
+      // keep the interaction, then fold the box to its ctx line; ▾ reopens it
+      const me = await read($, meA)
+      for (const b of await read($, statusA)) if (isMine(b, me)) turnBars.set(b.file, b)
+      const color = mark === '✓' ? 'green' : mark === '✗' ? 'red' : 'yellow'
+      await update($, lastA, () => ({
+        line: { glyph: mark, color, bar: '', text: parts.join(' · ').slice(mark.length + 1) },
+        plan: r.plan,
+        bars: [...turnBars.values()].sort((a, b) => a.startedAt - b.startedAt || a.file.localeCompare(b.file)),
+        endedAt: now,
+      }))
+      await update($, openA, () => false)
     }
     await update($, runA, () => null)
     if (!agents.some(a => a.status === 'running')) {
@@ -876,32 +910,30 @@ export const register: Register = on => {
     return `Whole job: ${parts.join(', ')}`
   }
 
-  // one script-bar or turn row: glyph, bar, optional session label, text, and a ✕ at the right
-  const lineRow = (el: El, key: string, l: Line, label: string | null, onX: () => unknown, dim = false) => {
-    const { Box, Text, Button } = el
+  // one script-bar or turn row: glyph, bar, optional session label, text. A failed row is
+  // drawn bold red throughout, so an error stands out in a box of green
+  const lineRow = (el: El, key: string, l: Line, label: string | null) => {
+    const { Text } = el
+    const alarm = l.color === 'red'
     return (
-      <Box key={key} flexDirection="row" justifyContent="space-between">
-        <Text wrap="truncate-end" dimColor={dim}>
-          <Text color={dim ? undefined : l.color} bold>{l.glyph} </Text>
-          <Text color={dim ? undefined : l.color}>{l.bar}</Text>
-          {label && <Text dimColor>{clip(label, 28)} › </Text>}
-          <Text tabular>{l.text}</Text>
-        </Text>
-        <Button key={`x-${key}`} plain onPress={onX}>
-          <Text dimColor> ✕</Text>
-        </Button>
-      </Box>
+      <Text key={key} wrap="truncate-end">
+        <Text color={l.color} bold>{l.glyph} </Text>
+        <Text color={l.color}>{l.bar}</Text>
+        {label && <Text dimColor={!alarm} color={alarm ? 'red' : undefined}>{clip(label, 28)} › </Text>}
+        <Text tabular color={alarm ? 'red' : undefined} bold={alarm}>{l.text}</Text>
+      </Text>
     )
   }
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const r = await read($, runA)
     const agents = await read($, agentsA)
-    const hidden = await read($, hiddenA)
     const allStatus = await read($, statusA)
     const me = await read($, meA)
     const peers = await read($, peersA)
     const pins = await read($, pinsA)
+    const open = await read($, openA)
+    const last = await read($, lastA)
     const running = agents.some(a => a.status === 'running')
     const usage = await read($, usageA)
     const now = Math.max(await read($, nowA), r?.lastEventAt ?? 0)
@@ -909,64 +941,74 @@ export const register: Register = on => {
     const titleOf = (sid: string | null) =>
       sid ? peers.find(p => p.session === sid)?.title ?? `session ${short(sid)}` : 'outside Claude Code'
 
-    // this session's bars (✕ hides until the next run), then rows pinned from other sessions (✕ unpins)
-    const mine = allStatus.filter(b => isMine(b, me) && hidden[b.file] !== b.startedAt)
+    const live = allStatus.filter(b => isMine(b, me))
+    // between turns the box keeps the last turn's bars as they ended, past their usual expiry
+    const mine = r ? live : [
+      ...(last?.bars ?? []).map(s => live.find(b => b.file === s.file) ?? s),
+      ...live.filter(b => !(last?.bars ?? []).some(s => s.file === b.file)),
+    ]
     const pinnedBars = allStatus.filter(b => !isMine(b, me) && pins.includes(`bar:${b.file}`))
     const pinnedTurns = peers.filter(p => pins.includes(`turn:${p.session}`) && isLive(p, now) && p.turn)
     const shown = [...mine, ...pinnedBars]
     const others = peers.filter(p => isLive(p, now) && p.turn).length
-    if (!r && !running && !shown.length && !pinnedTurns.length && !segs.length && !others) return next(e)
+    const turnOn = !!r || running
+    const hasMore = turnOn || !!last || shown.length > 0 || pinnedTurns.length > 0 || others > 0
+    if (!hasMore && !segs.length) return next(e)
     const el = $.ui.resolve(e)
     const { Box, Text, Button } = el
     const expanded = await read($, expandedA)
     const job = await read($, jobA)
-    const usageRow = segs.length ? (
-      <Text key="usage" dimColor wrap="truncate-end">
+
+    // the ctx line, always the last line, with the box's one toggle at its right end
+    const usageText = segs.length ? (
+      <Text dimColor wrap="truncate-end">
         {segs.map((s, i) => (
           <Text key={`u-${i}`} color={s.color} dimColor={!s.color}>
             {i ? ' · ' : ''}{s.text}
           </Text>
         ))}
       </Text>
-    ) : null
+    ) : (
+      <Text dimColor>{turnOn ? 'working…' : ''}</Text>
+    )
+    const usageRow = (
+      <Box key="usage" flexDirection="row" justifyContent="space-between">
+        {usageText}
+        {hasMore && (
+          <Button key="toggle" plain onPress={() => update($, openA, x => !x)}>
+            <Text dimColor> {open ? '▴' : '▾'}</Text>
+          </Button>
+        )}
+      </Box>
+    )
+    // collapsed: the ctx line alone, borderless
+    if (!open || !hasMore) return <Box paddingX={1} flexDirection="column">{usageRow}</Box>
+
     const othersRow = others ? (
       <Button key="others" plain onPress={() => openPane($)}>
         <Text dimColor>{others} other session{others === 1 ? '' : 's'} working · open pane ⇥</Text>
       </Button>
     ) : null
-    const unpin = (key: string) => () => update($, pinsA, ps => ps.filter(x => x !== key))
     const statusRows = [
-      ...mine.map(b =>
-        // keep only live bars' entries, so the map never outgrows the folder
-        lineRow(el, `status-${b.file}`, statusLine(b, now), null, () =>
-          update($, hiddenA, h => ({
-            ...Object.fromEntries(Object.entries(h).filter(([f]) => allStatus.some(s => s.file === f))),
-            [b.file]: b.startedAt,
-          })),
-        ),
-      ),
-      ...pinnedTurns.map(p => lineRow(el, `pin-turn-${p.session}`, p.turn!, p.title, unpin(`turn:${p.session}`))),
-      ...pinnedBars.map(b =>
-        lineRow(el, `pin-bar-${b.file}`, statusLine(b, now), titleOf(b.session), unpin(`bar:${b.file}`)),
-      ),
+      ...mine.map(b => lineRow(el, `status-${b.file}`, statusLine(b, now), null)),
+      ...pinnedTurns.map(p => lineRow(el, `pin-turn-${p.session}`, p.turn!, p.title)),
+      ...pinnedBars.map(b => lineRow(el, `pin-bar-${b.file}`, statusLine(b, now), titleOf(b.session))),
     ]
-    // idle with nothing but usage: the slim borderless line
-    if (!r && !running && !statusRows.length) {
-      return (
-        <Box paddingX={1} flexDirection="column">
-          {usageRow}
-          {othersRow}
-        </Box>
-      )
-    }
-    if (!r && !running) {
-      const tone: Tone = shown.some(b => b.state === 'fail') ? 'red'
+    const failed = shown.some(b => b.state === 'fail')
+
+    // between turns, open: the last interaction -- its summary, task list, script bars, helpers
+    if (!turnOn) {
+      const tone: Tone = failed ? 'red'
         : shown.some(b => b.state === 'running') || pinnedTurns.length ? 'cyan'
         : shown.some(b => b.state === 'waiting') ? 'yellow'
-        : 'green'
+        : last?.line.color ?? 'green'
       return (
         <Box flexDirection="column" borderStyle="round" borderColor={tone} paddingX={1}>
+          {last && lineRow(el, 'last', last.line, null)}
+          {last && last.plan.length > 0 && <Box key="last-plan" flexDirection="column" paddingLeft={2}>{planRows(el, last.plan)}</Box>}
           {statusRows}
+          {agents.length > 0 && <Box key="last-agents" flexDirection="column">{agentRows(el, agents, now)}</Box>}
+          {agents.length > 0 && <Text key="last-job" bold>{jobLine(agents, job, now)}</Text>}
           {othersRow}
           {usageRow}
         </Box>
@@ -977,7 +1019,7 @@ export const register: Register = on => {
     const toggle = () => update($, expandedA, x => !x)
 
     return (
-      <Box flexDirection="column" borderStyle="round" borderColor={color} paddingX={1}>
+      <Box flexDirection="column" borderStyle="round" borderColor={failed ? 'red' : color} paddingX={1}>
         <Button key="bar" plain onPress={toggle}>
           <Text color={color} bold>{glyph} </Text>
           <Text color={color}>{bar}</Text>
@@ -1010,7 +1052,6 @@ export const register: Register = on => {
     const me = await read($, meA)
     const peers = await read($, peersA)
     const allStatus = await read($, statusA)
-    const hidden = await read($, hiddenA)
     const pins = await read($, pinsA)
     const paneOpen = await read($, paneOpenA)
     const now = Math.max(await read($, nowA), r?.lastEventAt ?? 0)
@@ -1040,16 +1081,9 @@ export const register: Register = on => {
       <Button key={`pin-${key}`} label={pins.includes(key) ? 'Unpin' : 'Pin to box'} onPress={togglePin(key)} />
     )
     const barRow = (b: StatusBar, extra: unknown) => {
-      const l = statusLine(b, now)
-      const isHidden = hidden[b.file] === b.startedAt
       return (
         <Box key={`pb-${b.file}`} flexDirection="row" justifyContent="space-between">
-          <Text wrap="truncate-end" dimColor={isHidden}>
-            <Text color={isHidden ? undefined : l.color} bold>{l.glyph} </Text>
-            <Text color={isHidden ? undefined : l.color}>{l.bar}</Text>
-            <Text tabular>{l.text}</Text>
-            {isHidden && <Text> (hidden)</Text>}
-          </Text>
+          {lineRow(el, `pl-${b.file}`, statusLine(b, now), null)}
           {extra as never}
         </Box>
       )
@@ -1076,18 +1110,7 @@ export const register: Register = on => {
             {r && r.plan.length > 0 && <Box flexDirection="column">{planRows(el, r.plan)}</Box>}
             {myBars.length > 0 && (
               <Box flexDirection="column">
-                {myBars.map(b =>
-                  barRow(
-                    b,
-                    hidden[b.file] === b.startedAt ? (
-                      <Button
-                        key={`show-${b.file}`}
-                        label="Show"
-                        onPress={() => update($, hiddenA, h => Object.fromEntries(Object.entries(h).filter(([f]) => f !== b.file)))}
-                      />
-                    ) : null,
-                  ),
-                )}
+                {myBars.map(b => barRow(b, null))}
               </Box>
             )}
             {agents.length === 0 && <Text dimColor>No subagents in this job yet.</Text>}

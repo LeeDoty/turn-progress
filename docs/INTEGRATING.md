@@ -40,9 +40,8 @@ Within two seconds a row appears in the box: `⟳ ███░░░░░░░
 
 - Each bar is one file: `<status dir>/<slug>.json`, or `<slug>.<first 8 characters of the session id>.json` when written from inside a Claude Code session (see [Which session sees a bar](#which-session-sees-a-bar)).
 - The mod lists that folder every 2 seconds and draws every valid, current file it finds, oldest bar first.
-- Each row has a dim `✕` on the right. Clicking it hides that bar until its writer starts a new run (a new `startedAt`); updates to the same run stay hidden.
 - It never writes your files. Your program owns its file, and nothing is shared. The mod's one write is its own `sessions/` subfolder, where each open session describes itself for the other sessions' panes; don't write there.
-- The bars show during turns and between them. A job that runs overnight stays visible.
+- The bars show during turns and between them. Between turns the box is folded to its usage line, so click `▾` to look; a bar turning `fail` opens it by itself and draws that row in bold red. A bar that was already failed when the session started does not.
 - A file not modified for 6 hours is skipped whatever its `state` says, so an abandoned bar can never linger for days.
 
 **The status directory** is `$CLAUDE_STATUS_DIR` if that is set, else `~/.claude/turn-progress/status`.
@@ -188,7 +187,7 @@ While the script runs, the turn's own bar stays cyan. After a minute it says `Ba
 
 ### A program Claude doesn't start
 
-Anything on the same machine can write a status file: a scheduled backup, a local build server, a game-asset pipeline, a long training run. With no session id to stamp, its bar appears in every open Claude Code session within 2 seconds, between turns too, and goes away on its own after the job ends.
+Anything on the same machine can write a status file: a scheduled backup, a local build server, a game-asset pipeline, a long training run. With no session id to stamp, its bar appears in every open Claude Code session within 2 seconds (between turns, inside the folded box; a failure opens it) and goes away on its own after the job ends.
 
 For a program on another machine, have it write to a folder that syncs to this one and point `CLAUDE_STATUS_DIR` at that folder. Note that sync delay adds to the 2-second poll.
 
@@ -253,7 +252,7 @@ The mod also reads progress straight from the text of a Bash or PowerShell comma
 | ETA is wildly long after a pause | The pause is counted as slow progress. Reset `paceDone`/`paceAt` when you resume (see [Pausing and resuming](#pausing-and-resuming)). |
 | Count jumps backwards and forwards | Two processes are writing one bar. Give each its own name. |
 | One session's bars show in another session's box | The writer doesn't stamp `session`. Use a helper, or copy `CLAUDE_CODE_SESSION_ID` into the field yourself (see [Which session sees a bar](#which-session-sees-a-bar)). |
-| A bar you expect is missing, other sessions' bars show fine | It is stamped with a different session id: written by another session, or by this one before a `/clear` or resume (both start a new id). Or you hid it with `✕`; it returns when the job starts a new run. |
+| A bar you expect is missing, other sessions' bars show fine | It is stamped with a different session id: written by another session, or by this one before a `/clear` or resume (both start a new id). Or the box is folded: click `▾` at the end of the usage line. |
 | Bar finished but sits amber for 10 min | The job exited without writing `done` or `fail`. |
 | No bars show at all, and no usage line either | The mod isn't loaded in this session. Plugins load at session start, so restart after installing or updating. |
 | A session shows old behavior after an update | That session started before the update and keeps the version it loaded. Restart it. |

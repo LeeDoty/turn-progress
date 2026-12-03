@@ -78,6 +78,9 @@ export type Peer = {
   plan: PlanItem[]
 }
 
+// a finished turn as the box keeps it: its summary row, task list and script bars
+export type Last = { line: Line; plan: PlanItem[]; bars: StatusBar[]; endedAt: number }
+
 declare module 'claude-code' {
   interface PluginState {
     'turn-progress': {
@@ -88,8 +91,10 @@ declare module 'claude-code' {
       job: Shaped<Job | null>
       expanded: boolean
       status: Shaped<StatusBar[]>
-      // bars hidden with ✕: file -> the startedAt of the run that was hidden
-      hidden: Record<string, number>
+      // the box's one toggle
+      open: boolean
+      // the last finished turn, shown when the box is reopened between turns
+      last: Shaped<Last | null>
       // this session's id, as status files are stamped with it
       me: string | null
       // other sessions, from their published files

@@ -41,6 +41,9 @@ const start = async ($: Engine, on: On, map: Record<string, unknown>, env?: Reco
   mock.env(on, env ?? { CLAUDE_STATUS_DIR: DIR })
   files(on, map)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('ui.toast', () => ({ value: undefined }))
   await $.session.start({ cwd: 'C:/w', surface: 'terminal', isInteractive: true })
   await clock.advance(2000)
   return clock
@@ -49,6 +52,7 @@ const start = async ($: Engine, on: On, map: Record<string, unknown>, env?: Reco
 test('a running bar shows its count, detail and ETA from its pace', async ($, on) => {
   await start($, on, { 'blind-reader-hollow.json': bar({}) })
   const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'toggle' })
   const row = await ui.find({ type: 'Text', text: /blind-reader Hollow · 4\/10 · Ava: ch 4 · ~1m0[0-9]s left/ })
   expect(row).toBeDefined()
   await ui.unmount()
@@ -57,6 +61,7 @@ test('a running bar shows its count, detail and ETA from its pace', async ($, on
 test('a waiting bar shows when its limit resets', async ($, on) => {
   await start($, on, { 'r.json': bar({ state: 'waiting', resetAt: T0 + 2 * 3_600_000 }) })
   const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'toggle' })
   expect(await ui.find({ type: 'Text', text: /waiting · resets \d\d:\d\d \(in 1\d\dm\d\ds\)/ })).toBeDefined()
   await ui.unmount()
 })
@@ -81,31 +86,80 @@ test("a bar stamped with another session's id stays in that session's box", asyn
     'shared.json': bar({ name: 'export pdfs' }),
   })
   const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'toggle' })
   expect(await ui.find({ type: 'Text', text: /tests mine/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /export pdfs/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /tests theirs/ })).toBeUndefined()
   await ui.unmount()
 })
 
-test('✕ hides a bar through its updates, and its next run shows it again', async ($, on) => {
-  const map: Record<string, unknown> = {
-    'p.json': bar({ name: 'tests publish', state: 'fail', detail: '1 failure' }),
-    'k.json': bar({ name: 'keep me' }),
-  }
+test('between turns the box starts folded to its ctx line, with nothing to open when nothing ran', async ($, on) => {
+  await start($, on, { 'r.json': bar({ name: 'refresh Hollow' }) })
+  const ui = await $.ui.mount(BAND)
+  expect(await ui.find({ type: 'Text', text: /refresh Hollow/ })).toBeUndefined()
+  expect(await ui.find({ key: 'toggle' })).toBeDefined()
+  await ui.press({ key: 'toggle' })
+  expect(await ui.find({ type: 'Text', text: /refresh Hollow/ })).toBeDefined()
+  await ui.press({ key: 'toggle' })
+  expect(await ui.find({ type: 'Text', text: /refresh Hollow/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a turn opens the box; its end folds it, and ▾ reopens the last interaction until the next turn', async ($, on) => {
+  const map: Record<string, unknown> = {}
   const clock = await start($, on, map)
   const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ type: 'Text', text: /tests publish/ })).toBeDefined()
-  await ui.press({ key: 'x-status-p.json' })
-  expect(await ui.find({ type: 'Text', text: /tests publish/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /keep me/ })).toBeDefined()
-  // the same run updating again stays hidden
-  map['p.json'] = bar({ name: 'tests publish', state: 'fail', detail: 'still', updatedAt: T0 + 2000 })
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  // the box is open during the turn: a script bar appears under the turn row
+  map['r.json'] = bar({ name: 'refresh Hollow', state: 'running', startedAt: T0, paceAt: T0, updatedAt: T0 + 2000, done: 3, total: 6 })
+  await clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /refresh Hollow · 3\/6/ })).toBeDefined()
+  map['r.json'] = bar({ name: 'refresh Hollow', state: 'done', startedAt: T0, updatedAt: T0 + 4000, done: 6, total: 6 })
+  await clock.advance(2000)
+  await $.turn.complete({ answer: '', durationMs: 5000, isAborted: false, turnId: 't1', reason: 'answer' })
+  // folded: only the ctx line and its toggle
+  expect(await ui.find({ type: 'Text', text: /refresh Hollow/ })).toBeUndefined()
+  // long after the done bar would have expired, ▾ still brings back the whole interaction
+  delete map['r.json']
+  await clock.advance(10 * 60_000)
+  await ui.press({ key: 'toggle' })
+  expect(await ui.find({ type: 'Text', text: /refresh Hollow · 6\/6 · done in 4s/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /5s · \d+ tools/ })).toBeDefined()
+  // the next turn starts open and forgets it
+  await $.turn.start({ text: 'again', turnId: 't2' })
+  expect(await ui.find({ type: 'Text', text: /refresh Hollow/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('collapsing mid-turn leaves only the ctx line', async ($, on) => {
+  const clock = await start($, on, { 'r.json': bar({ name: 'refresh Hollow' }) })
+  const ui = await $.ui.mount(BAND)
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await clock.advance(1000)
+  expect(await ui.find({ key: 'bar' })).toBeDefined()
+  await ui.press({ key: 'toggle' })
+  expect(await ui.find({ key: 'bar' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /refresh Hollow/ })).toBeUndefined()
+  expect(await ui.find({ key: 'toggle' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a new failure opens the folded box and is drawn red; one already there at start does not', async ($, on) => {
+  const map: Record<string, unknown> = { 'old.json': bar({ name: 'old run', state: 'fail', detail: 'stale' }) }
+  const clock = await start($, on, map)
+  const ui = await $.ui.mount(BAND)
+  expect(await ui.find({ type: 'Text', text: /old run/ })).toBeUndefined()
+  // a running bar changing does not open it
+  map['p.json'] = bar({ name: 'tests publish', updatedAt: T0 + 2000 })
   await clock.advance(2000)
   expect(await ui.find({ type: 'Text', text: /tests publish/ })).toBeUndefined()
-  // a new run (a new startedAt) is drawn again
-  map['p.json'] = bar({ name: 'tests publish', done: 1, startedAt: T0 + 3000, paceAt: T0 + 3000, updatedAt: T0 + 4000 })
+  // its failure does
+  map['p.json'] = bar({ name: 'tests publish', state: 'fail', detail: '1 failure', updatedAt: T0 + 4000 })
   await clock.advance(2000)
-  expect(await ui.find({ type: 'Text', text: /tests publish · 1\/10/ })).toBeDefined()
+  const row = await ui.find({ type: 'Text', text: /^tests publish · 4\/10 · failed: 1 failure$/ })
+  expect(row).toBeDefined()
+  expect(row!.props.color).toBe('red')
+  expect(row!.props.bold).toBe(true)
   await ui.unmount()
 })
 

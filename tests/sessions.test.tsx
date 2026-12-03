@@ -121,13 +121,14 @@ test('the pane lists this session first and open, others closed with a summary',
   await ui.unmount()
 })
 
-test("Pin to box puts another session's bar and turn in this box; ✕ takes them out", async ($, on) => {
+test("Pin to box puts another session's bar and turn in this box; Unpin takes them out", async ($, on) => {
   await start($, on, {
     [TRANSCRIPT]: transcript,
     [`${DIR}/sessions/${THEM}.json`]: peer({}),
     [`${DIR}/theirs.bbbb2222.json`]: bar({ name: 'tests refresh', session: THEM }),
   })
   const box = await $.ui.mount(BAND)
+  await box.press({ key: 'toggle' })
   expect(await box.find({ type: 'Text', text: /tests refresh/ })).toBeUndefined()
   expect(await box.find({ type: 'Text', text: /1 other session working/ })).toBeDefined()
 
@@ -139,7 +140,7 @@ test("Pin to box puts another session's bar and turn in this box; ✕ takes them
   expect(await box.find({ type: 'Text', text: /Run the suites/ })).toBeDefined()
   expect(await box.find({ type: 'Text', text: /Retire Cowork compatibility ›/ })).toBeDefined()
 
-  await box.press({ key: 'x-pin-bar-theirs.bbbb2222.json' })
+  await pane.press({ key: 'pin-bar:theirs.bbbb2222.json' })
   expect(await box.find({ type: 'Text', text: /tests refresh/ })).toBeUndefined()
   expect(await box.find({ type: 'Text', text: /Run the suites/ })).toBeDefined()
   await pane.unmount()
@@ -153,7 +154,8 @@ test('an ended or silent session loses its turn row but keeps its title', async 
     [`${DIR}/theirs.bbbb2222.json`]: bar({ name: 'tests refresh', session: THEM }),
   })
   const box = await $.ui.mount(BAND)
-  expect(await box.find({ type: 'Text', text: /other session/ })).toBeUndefined()
+  // nothing of this session's to open, and no live session working: no toggle at all
+  expect(await box.find({ key: 'toggle' })).toBeUndefined()
   const pane = await $.ui.mount(PANE)
   expect(await pane.find({ type: 'Text', text: /▸ Retire Cowork compatibility/ })).toBeDefined()
   expect(await pane.find({ type: 'Text', text: /working/ })).toBeUndefined()
