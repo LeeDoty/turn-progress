@@ -16,8 +16,20 @@ A Claude Code mod that shows a live, terse progress bar for every turn while Cla
 - **Usage line** (dim, the last line of the box; alone and borderless between turns): `ctx 46% to compact (183K / 400K max 1.0M) · 5h 36% → 1:30 PM · warm 52m`. Context is measured against the compaction point; the weekly limit appears only past 80%; cache warmth counts down from the last response's cache lifetime. Figures turn amber at 80% and red at 95%, and the first crossing of 90% raises one toast.
 - **Subagents**: click the bar to open a list of helpers in place: each one's status, duration, tokens and approximate cost, plus a "Whole job" total. **Open in pane ⇥** moves that list to the side pane, where it stays after the turn ends. Per-helper cost is the session's cost shared out by each stream's token weight, so it is an estimate.
 - **States**: cyan `⟳` running; amber `⏸` after 60 s with no event; red `✗ <step>` when a tool call fails (clears on the next success). A tool still running counts as work, not silence: past a minute the bar says `Bash running 3m08s` and stays cyan, turning amber only once that one call passes 10 minutes.
-- **Script bars**: a script anywhere can report a named bar by writing one JSON file per bar to `~/.claude/turn-progress/status/<name>.json` (or `$CLAUDE_STATUS_DIR`; `off` disables it), replaced atomically: `{name, done, total, detail, state, startedAt, updatedAt, paceDone?, paceAt?, resetAt?}`, with `state` one of `running`, `waiting`, `done`, `fail` and times in epoch ms. The mod polls that folder every 2 s and draws each bar with its count, detail and ETA from its own pace; a `waiting` bar shows when its `resetAt` comes. A running bar disappears 10 minutes after its last update, a `done` one after 2, a `fail` one after 10. These bars show between turns too, so a detached overnight run stays visible.
+- **Script bars**: any script or program can put its own named bar in the box by writing a small JSON status file. They show between turns too, so a detached overnight run stays visible. See [Integrating your own work](#integrating-your-own-work).
 - **On finish**: a toast such as `✓ 3m12s · 41 tools · 180k tok · $0.92 · 2 ✗` that stays until clicked.
+
+## Integrating your own work
+
+Skills, scripts, scheduled jobs and other programs report progress by writing one small JSON file per bar. [docs/INTEGRATING.md](docs/INTEGRATING.md) covers the file format, which mechanism fits which job, recipes for skills and background runs, and troubleshooting. Drop-in helpers with no dependencies are in [`examples/`](examples) for Python, Node, PowerShell and bash:
+
+```python
+from status_bar import StatusBar
+with StatusBar("transcode videos", total=len(videos)) as bar:
+    for v in videos:
+        transcode(v)
+        bar.step(detail=v.name)
+```
 
 ## Install
 
@@ -40,4 +52,4 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 ## Limits
 
 - Claude's stated estimates are found by pattern matching, so a stray "about 5 minutes" in prose can set the ETA.
-- `claude-progress` counts are seen only when called directly in a Bash or PowerShell command; from inside a script, write a status file instead (see **Script bars**).
+- `claude-progress` counts are seen only when called directly in a Bash or PowerShell command; from inside a script, write a status file instead (see [docs/INTEGRATING.md](docs/INTEGRATING.md)).
