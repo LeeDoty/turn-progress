@@ -49,7 +49,16 @@ claude plugin install turn-progress --marketplace leedoty/turn-progress
 
 In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `leedoty/turn-progress`, then Add plugin.
 
+Plugins load when a session starts, so restart Claude Code after installing or updating. A session that was already open keeps the version it started with.
+
+If the install is refused because a marketplace named `turn-progress` already exists with a different source (for example a local copy you registered earlier), remove that one first with `claude plugin marketplace remove turn-progress`, then install again.
+
+Run only one progress-bar mod at a time. Two mods drawing above the prompt stack two boxes, and two copies of this one (an installed copy plus a development copy, say) draw everything twice.
+
 ## Limits
 
 - Claude's stated estimates are found by pattern matching, so a stray "about 5 minutes" in prose can set the ETA.
-- `claude-progress` counts are seen only when called directly in a Bash or PowerShell command; from inside a script, write a status file instead (see [docs/INTEGRATING.md](docs/INTEGRATING.md)).
+- `claude-progress` counts are seen only when called directly in a Bash or PowerShell command, and only where something defines `CLAUDE_PROGRESS_SH`/`CLAUDE_PROGRESS_PS1`; stock Claude Code does not. Write a status file instead (see [docs/INTEGRATING.md](docs/INTEGRATING.md)).
+- Step counts come from the task list in the desktop app's Code tab. The terminal CLI's own to-do tool is not read, so there the bar shows tool activity instead of steps.
+- When the compaction point can't be read from the context breakdown, the usage line falls back to `ctx 18% (183K max 1M)`: measured against the full window, without "to compact".
+- Per-subagent cost is the session's cost shared out by each stream's token weight, so it is an estimate.

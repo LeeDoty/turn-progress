@@ -42,6 +42,7 @@ Within two seconds a row appears in the box: `⟳ ███░░░░░░░
 - The mod lists that folder every 2 seconds and draws every valid, current file it finds, oldest bar first.
 - It never writes to the folder. Your program owns its file, and nothing is shared.
 - The bars show during turns and between them. A job that runs overnight stays visible.
+- A file not modified for 6 hours is skipped whatever its `state` says, so an abandoned bar can never linger for days.
 
 **The status directory** is `$CLAUDE_STATUS_DIR` if that is set, else `~/.claude/turn-progress/status`.
 
@@ -240,3 +241,6 @@ The mod also reads progress straight from the text of a Bash or PowerShell comma
 | Count jumps backwards and forwards | Two processes are writing one bar. Give each its own name. |
 | Bar finished but sits amber for 10 min | The job exited without writing `done` or `fail`. |
 | No bars show at all, and no usage line either | The mod isn't loaded in this session. Plugins load at session start, so restart after installing or updating. |
+| A session shows old behavior after an update | That session started before the update and keeps the version it loaded. Restart it. |
+| Two boxes, or every row twice | Two progress mods are loaded, or two copies of this one (an installed copy and a development copy). Keep one. |
+| A `running` or `waiting` bar vanished after hours | Files not modified for 6 hours are skipped. A long wait should rewrite its file now and then. |
