@@ -1,4 +1,5 @@
 export type Count = { name: string; done: number; total: number; startedAt: number }
+export type InFlight = { key: number; tool: string; since: number }
 export type PlanItem = { content: string; status: string }
 export type Run = {
   startedAt: number
@@ -15,6 +16,8 @@ export type Run = {
   tokens: number
   usd0: number | null
   usd: number | null
+  // tool calls started and not yet returned
+  inFlight: InFlight[]
 }
 export type AgentStatus = 'running' | 'completed' | 'failed' | 'stopped'
 export type AgentRow = {

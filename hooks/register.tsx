@@ -4,7 +4,7 @@ import type { ElementTable, EngineInterface, Register } from 'claude-code'
 import type { AgentRow, Count, Job, PlanItem, RateRow, Run, StatusBar, StatusState, UsageInfo } from '../types'
 
 // shape tags: bump when a stored value's fields change, so an older one is declined
-const runA = atom({ plugin: 'turn-progress', key: 'run' } as const, null, { shape: 'run-2' })
+const runA = atom({ plugin: 'turn-progress', key: 'run' } as const, null, { shape: 'run-3' })
 const nowA = atom({ plugin: 'turn-progress', key: 'now' } as const, 0)
 const agentsA = atom({ plugin: 'turn-progress', key: 'agents' } as const, [], { shape: 'agents-1' })
 const jobA = atom({ plugin: 'turn-progress', key: 'job' } as const, null, { shape: 'job-1' })
@@ -97,6 +97,9 @@ const usageSegs = (u: UsageInfo, now: number): Seg[] => {
 }
 
 const STALL_MS = 60_000
+// a tool still running is work, not a stall, until it has run this long
+const TOOL_STALL_MS = 10 * 60_000
+let callSeq = 0
 const PLAN_TOOL = 'mcp__ccd_turn__update_plan'
 const PANE = 'turn-progress-agents'
 
@@ -469,7 +472,7 @@ export const register: Register = on => {
     const run: Run = {
       startedAt: now, lastEventAt: now, tools: 0, fails: 0, failedStep: null,
       step: 'thinking', plan: [], count: null, claimEndsAt: null, claimMs: null, claimAt: null,
-      tokens: 0, usd0: lastUsd, usd: lastUsd,
+      tokens: 0, usd0: lastUsd, usd: lastUsd, inFlight: [],
     }
     await update($, runA, () => run)
     await update($, nowA, () => now)
@@ -537,6 +540,8 @@ export const register: Register = on => {
 
     // bookkeeping never blocks the tool: every write is caught
     const t0 = await $.clock.now().catch(() => 0)
+    const key = ++callSeq
+    const tool = e.tool.replace(/^mcp__.*__/, '')
     await update($, runA, r => {
       if (!r) return r
       const plan = e.tool === PLAN_TOOL ? applyPlan(r.plan, args) : r.plan
@@ -549,16 +554,24 @@ export const register: Register = on => {
       const step =
         isMain && e.tool !== PLAN_TOOL ? (active ? `${active} › ${clip(label, 30)}` : clip(label))
         : active ?? r.step
-      return { ...r, plan, count, step, tools: r.tools + 1, lastEventAt: t0 }
+      const inFlight = [...(r.inFlight ?? []), { key, tool, since: t0 }]
+      return { ...r, plan, count, step, tools: r.tools + 1, lastEventAt: t0, inFlight }
     }).catch(() => undefined)
 
-    const res = await next(e)
+    const land = (r: Run | null) => (r ? { ...r, inFlight: (r.inFlight ?? []).filter(t => t.key !== key) } : r)
+    let res: Awaited<ReturnType<typeof next>>
+    try {
+      res = await next(e)
+    } catch (err) {
+      await update($, runA, land).catch(() => undefined)
+      throw err
+    }
     const failed = res.deny !== undefined || res.isError === true
     const t1 = await $.clock.now().catch(() => 0)
     await update($, runA, r =>
       r
         ? {
-            ...r,
+            ...land(r)!,
             lastEventAt: t1,
             fails: r.fails + (failed ? 1 : 0),
             failedStep: failed ? clip(label, 40) : isMain ? null : r.failedStep,
@@ -707,7 +720,11 @@ export const register: Register = on => {
       )
     }
 
-    const stalled = r ? now - r.lastEventAt >= STALL_MS : false
+    // the longest-running tool, if any: while one runs the turn is working, not stalled
+    const open = r?.inFlight ?? []
+    const longest = open.reduce<(typeof open)[number] | null>((a, t) => (a && a.since <= t.since ? a : t), null)
+    const toolMs = longest ? now - longest.since : 0
+    const stalled = r ? (longest ? toolMs >= TOOL_STALL_MS : now - r.lastEventAt >= STALL_MS) : false
     const color = r?.failedStep ? 'red' : stalled ? 'yellow' : 'cyan'
     const glyph = r?.failedStep ? '✗' : stalled ? '⏸' : '⟳'
 
@@ -723,6 +740,7 @@ export const register: Register = on => {
       const left = eta(r, now)
       if (left) bits.push(`${left} left`)
       if (r.failedStep) bits.push(`✗ ${r.failedStep}`)
+      else if (longest && toolMs >= STALL_MS) bits.push(`${longest.tool} running ${fmt(toolMs)}`)
       else if (stalled) bits.push(`${fmt(now - r.lastEventAt)} idle`)
       bits.push(clip(r.step, 56))
       if (c && c.total > 0) bits.push(`${c.name} ${k(c.done)}/${k(c.total)}`)
