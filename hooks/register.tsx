@@ -770,7 +770,6 @@ export const register: Register = on => {
           <Text tabular wrap="truncate-end">{bits.join(' · ')}</Text>
           <Text dimColor> {expanded ? '▴' : '▾'}</Text>
         </Button>
-        {usageRow}
         {statusRows}
         {expanded && (
           <Box key="detail" flexDirection="column" marginTop={1}>
@@ -782,6 +781,7 @@ export const register: Register = on => {
             </Box>
           </Box>
         )}
+        {usageRow}
       </Box>
     )
   })

@@ -1,1 +1,1 @@
-{ "name": "turn-progress", "version": "0.3.1", "description": "Live terse progress bar for each turn (elapsed, ETA, step, tokens/cost, stall and failure) plus bars scripts report through status files.", "types": "./types/index.d.ts" }
+{ "name": "turn-progress", "version": "0.3.2", "description": "Live terse progress bar for each turn (elapsed, ETA, step, tokens/cost, stall and failure) plus bars scripts report through status files.", "types": "./types/index.d.ts" }

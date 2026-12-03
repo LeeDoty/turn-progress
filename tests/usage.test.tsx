@@ -62,3 +62,37 @@ test('a limit past 90% shows, colours, and toasts exactly once', async ($, on) =
   expect(toasts.filter(t => /Weekly limit at 9\d%/.test(t)).length).toBe(1)
   await ui.unmount()
 })
+
+test('during a turn the usage line is the last row, below script bars and the expanded detail', async ($, on) => {
+  const DIR = 'C:/status'
+  on('fs.list', (_, e) => ({
+    value: e.path.replace(/\\/g, '/') === DIR
+      ? [{ name: 'suite.json', kind: 'file' as const, size: 1, mtimeMs: T0, isLink: false }]
+      : [],
+  }))
+  on('fs.read', () => ({
+    value: JSON.stringify({
+      name: 'tests publish', done: 124, total: 124, detail: '14 failures', state: 'fail',
+      startedAt: T0 - 60_000, updatedAt: T0, paceDone: 0, paceAt: T0 - 60_000,
+    }),
+  }))
+  const clock = mock.clock(on, { now: T0 })
+  mock.env(on, { CLAUDE_STATUS_DIR: DIR })
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.usage', () => ({ value: { startedAt: T0, context: ctx, rateLimits: [rate('five_hour', 3)] } as never }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  await $.session.start({ cwd: 'C:/w', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'go', turnId: 't1' })
+  await clock.advance(2000)
+
+  const ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, isWorking: true } })
+  await ui.press({ key: 'bar' })
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+  const at = (re: RegExp) => texts.findIndex(t => re.test(t))
+  const usage = at(/^ctx \d+%/)
+  expect(usage).toBeGreaterThan(-1)
+  expect(usage).toBeGreaterThan(at(/tests publish/))
+  expect(usage).toBeGreaterThan(at(/No subagents this turn/))
+  await ui.unmount()
+})
