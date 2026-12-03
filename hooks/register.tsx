@@ -13,7 +13,7 @@ const statusA = atom({ plugin: 'turn-progress', key: 'status' } as const, [], { 
 // the box's one toggle: opened by each turn and by a new failure, closed when a turn ends
 const openA = atom({ plugin: 'turn-progress', key: 'open' } as const, false)
 // the last finished turn, kept so the box can be reopened on it until the next turn starts
-const lastA = atom({ plugin: 'turn-progress', key: 'last' } as const, null, { shape: 'last-1' })
+const lastA = atom({ plugin: 'turn-progress', key: 'last' } as const, null, { shape: 'last-2' })
 const usageA = atom({ plugin: 'turn-progress', key: 'usage' } as const, null, { shape: 'usage-1' })
 const meA = atom({ plugin: 'turn-progress', key: 'me' } as const, null as string | null)
 const peersA = atom({ plugin: 'turn-progress', key: 'peers' } as const, [], { shape: 'peers-1' })
@@ -566,6 +566,70 @@ function startPoller($: EngineInterface): void {
   poller = $.clock.every(POLL_MS, () => void pollStatus($))
 }
 
+// ---- hover cards: the expanded context behind each row ----
+const planWord = (s: string): string => (s === 'completed' ? 'done' : s === 'in_progress' ? 'in progress' : 'not started')
+const turnTip = (r: Run | null, agents: AgentRow[], job: Job | null, now: number, expanded: boolean): string[] => {
+  if (!r) return job ? [`Helpers still working, ${fmt(now - job.startedAt)} since the job began`] : []
+  const done = r.plan.filter(p => p.status === 'completed').length
+  const source =
+    r.claimMs !== null ? `ETA from Claude's own estimate of ${fmt(r.claimMs)}${factor !== null ? `; past turns ran ×${factor.toFixed(1)} their estimates` : ''}`
+    : r.count && r.count.total > 0 ? `ETA from the ${r.count.name} count, ${r.count.done} of ${r.count.total}`
+    : r.plan.length ? `ETA from task-list pace, ${done} of ${r.plan.length} tasks done`
+    : 'No estimate yet'
+  const cost = r.usd !== null && r.usd0 !== null && r.usd > r.usd0 ? ` · ${usdOf(r.usd - r.usd0)}` : ''
+  return [
+    `Started ${clock12(r.startedAt)}, ${fmt(now - r.startedAt)} so far`,
+    `Now: ${r.step}`,
+    source,
+    `${r.tools} tool call${r.tools === 1 ? '' : 's'}${r.fails ? `, ${r.fails} failed` : ''} · ${k(r.tokens)} tokens${cost}`,
+    agents.length ? `${agents.filter(a => a.status !== 'running').length} of ${agents.length} helpers finished` : '',
+    expanded ? 'Click to hide the task list' : 'Click for the task list and helpers',
+  ]
+}
+const lastTip = (l: Last): string[] => [
+  `The last turn: ${l.startedAt ? `${clock12(l.startedAt)} to ` : 'ended '}${clock12(l.endedAt)}`,
+  'Elapsed · tool calls · tokens · cost; est → actual when Claude gave one',
+  'Kept here until the next turn starts',
+]
+const barTip = (b: StatusBar, now: number, from: string | null): string[] => {
+  const word = b.state === 'fail' ? 'Failed' : b.state === 'done' ? 'Done' : b.state === 'waiting' ? 'Waiting' : 'Running'
+  const did = b.done - b.paceDone
+  const mins = (now - b.paceAt) / 60_000
+  return [
+    from ? `${b.name}, from ${from}` : b.name,
+    `${word} · started ${clock12(b.startedAt)} · updated ${fmt(now - b.updatedAt)} ago`,
+    b.detail ? `Detail: ${b.detail}` : '',
+    b.state === 'running' && did > 0 && mins > 0 ? `Pace ${(did / mins).toFixed(1)}/min since ${clock12(b.paceAt)}` : '',
+    b.resetAt !== null ? `Resumes after ${clock12(b.resetAt)}` : '',
+    `Reported by a script: ${b.file}`,
+  ]
+}
+const agentTip = (a: AgentRow, now: number): string[] => [
+  `${a.name} (${a.type})`,
+  `${a.status} · started ${clock12(a.startedAt)} · ${fmt((a.endedAt ?? now) - a.startedAt)}`,
+  `${k(a.tokens)} tokens${a.usd > 0 ? ` · ≈ ${usdOf(a.usd)}, an estimate` : ''}`,
+]
+const usageTip = (u: UsageInfo, now: number): string[] => {
+  const lines: string[] = []
+  if (u.ctxTokens !== null) {
+    lines.push(u.compactAt
+      ? `Context: ${tok(u.ctxTokens)} of ${tok(u.compactAt)} before auto-compact (window ${tok(u.window)})`
+      : `Context: ${tok(u.ctxTokens)} of a ${tok(u.window)} window`)
+  }
+  for (const r of u.rates) {
+    const name = r.kind === 'five_hour' ? '5-hour limit' : r.kind === 'seven_day' ? 'Weekly limit' : `${r.kind} limit`
+    lines.push(`${name}: ${Math.round(r.percent)}% used${r.resetsAt ? `, resets ${clock12(r.resetsAt)}` : ''}`)
+  }
+  if (u.lastResponseAt !== null) {
+    const left = u.cacheTtlMs - (now - u.lastResponseAt)
+    lines.push(left > 0
+      ? `Prompt cache warm ${fmt(left)} more (${u.cacheTtlMs >= 3_600_000 ? '1-hour' : '5-minute'} lifetime)`
+      : 'Prompt cache cold: the next reply re-reads the whole context')
+  }
+  lines.push('Amber at 80%, red at 95%')
+  return lines
+}
+
 async function openPane($: EngineInterface): Promise<void> {
   await $.ui.open({ id: PANE, title: 'Progress · all sessions' })
   await update($, expandedA, () => false)
@@ -843,6 +907,7 @@ export const register: Register = on => {
       await update($, lastA, () => ({
         line: { glyph: mark, color, bar: '', text: parts.join(' · ').slice(mark.length + 1) },
         plan: r.plan,
+        startedAt: r.startedAt,
         bars: [...turnBars.values()].sort((a, b) => a.startedAt - b.startedAt || a.file.localeCompare(b.file)),
         endedAt: now,
       }))
@@ -911,17 +976,43 @@ export const register: Register = on => {
   }
 
   // one script-bar or turn row: glyph, bar, optional session label, text. A failed row is
-  // drawn bold red throughout, so an error stands out in a box of green
-  const lineRow = (el: El, key: string, l: Line, label: string | null) => {
+  // drawn bold red throughout, so an error stands out in a box of green. `scope` makes the
+  // row the trigger of its hover card
+  const lineRow = (el: El, key: string, l: Line, label: string | null, scope?: string) => {
     const { Text } = el
     const alarm = l.color === 'red'
     return (
-      <Text key={key} wrap="truncate-end">
+      <Text key={key} wrap="truncate-end" hover={scope ? { scope } : undefined}>
         <Text color={l.color} bold>{l.glyph} </Text>
         <Text color={l.color}>{l.bar}</Text>
         {label && <Text dimColor={!alarm} color={alarm ? 'red' : undefined}>{clip(label, 28)} › </Text>}
         <Text tabular color={alarm ? 'red' : undefined} bold={alarm}>{l.text}</Text>
       </Text>
+    )
+  }
+
+  // a hover card: hidden until the pointer is on an element of the same scope. It floats
+  // over the rows below (or, for the lower half of the box, above) so nothing moves
+  const card = (el: El, scope: string, lines: string[], below: boolean) => {
+    const { Box, Text } = el
+    const body = lines.filter(Boolean).map(t => clip(t, 76))
+    if (!body.length) return null
+    return (
+      <Box
+        key={`card-${scope}`}
+        position="absolute"
+        left={2}
+        top={below ? 1 : -(body.length + 2)}
+        display="none"
+        hover={{ display: 'flex', scope }}
+        flexDirection="column"
+        borderStyle="round"
+        borderColor="gray"
+        backgroundColor="black"
+        paddingX={1}
+      >
+        {body.map((t, i) => <Text key={`l${i}`}>{t}</Text>)}
+      </Box>
     )
   }
 
@@ -950,7 +1041,8 @@ export const register: Register = on => {
     const pinnedBars = allStatus.filter(b => !isMine(b, me) && pins.includes(`bar:${b.file}`))
     const pinnedTurns = peers.filter(p => pins.includes(`turn:${p.session}`) && isLive(p, now) && p.turn)
     const shown = [...mine, ...pinnedBars]
-    const others = peers.filter(p => isLive(p, now) && p.turn).length
+    const working = peers.filter(p => isLive(p, now) && p.turn)
+    const others = working.length
     const turnOn = !!r || running
     const hasMore = turnOn || !!last || shown.length > 0 || pinnedTurns.length > 0 || others > 0
     if (!hasMore && !segs.length) return next(e)
@@ -959,85 +1051,146 @@ export const register: Register = on => {
     const expanded = await read($, expandedA)
     const job = await read($, jobA)
 
-    // the ctx line, always the last line, with the box's one toggle at its right end
-    const usageText = segs.length ? (
-      <Text dimColor wrap="truncate-end">
-        {segs.map((s, i) => (
-          <Text key={`u-${i}`} color={s.color} dimColor={!s.color}>
-            {i ? ' · ' : ''}{s.text}
-          </Text>
-        ))}
-      </Text>
-    ) : (
-      <Text dimColor>{turnOn ? 'working…' : ''}</Text>
-    )
-    const usageRow = (
-      <Box key="usage" flexDirection="row" justifyContent="space-between">
-        {usageText}
-        {hasMore && (
-          <Button key="toggle" plain onPress={() => update($, openA, x => !x)}>
-            <Text dimColor> {open ? '▴' : '▾'}</Text>
-          </Button>
-        )}
-      </Box>
-    )
-    // collapsed: the ctx line alone, borderless
-    if (!open || !hasMore) return <Box paddingX={1} flexDirection="column">{usageRow}</Box>
-
-    const othersRow = others ? (
-      <Button key="others" plain onPress={() => openPane($)}>
-        <Text dimColor>{others} other session{others === 1 ? '' : 's'} working · open pane ⇥</Text>
-      </Button>
-    ) : null
-    const statusRows = [
-      ...mine.map(b => lineRow(el, `status-${b.file}`, statusLine(b, now), null)),
-      ...pinnedTurns.map(p => lineRow(el, `pin-turn-${p.session}`, p.turn!, p.title)),
-      ...pinnedBars.map(b => lineRow(el, `pin-bar-${b.file}`, statusLine(b, now), titleOf(b.session))),
-    ]
+    // every row of the box, top to bottom: its scope, its drawing, its hover card
+    type Row = { scope: string; node: unknown; tip: string[]; right?: unknown }
+    const rows: Row[] = []
     const failed = shown.some(b => b.state === 'fail')
 
-    // between turns, open: the last interaction -- its summary, task list, script bars, helpers
-    if (!turnOn) {
-      const tone: Tone = failed ? 'red'
-        : shown.some(b => b.state === 'running') || pinnedTurns.length ? 'cyan'
-        : shown.some(b => b.state === 'waiting') ? 'yellow'
-        : last?.line.color ?? 'green'
-      return (
-        <Box flexDirection="column" borderStyle="round" borderColor={tone} paddingX={1}>
-          {last && lineRow(el, 'last', last.line, null)}
-          {last && last.plan.length > 0 && <Box key="last-plan" flexDirection="column" paddingLeft={2}>{planRows(el, last.plan)}</Box>}
-          {statusRows}
-          {agents.length > 0 && <Box key="last-agents" flexDirection="column">{agentRows(el, agents, now)}</Box>}
-          {agents.length > 0 && <Text key="last-job" bold>{jobLine(agents, job, now)}</Text>}
-          {othersRow}
-          {usageRow}
+    if (open && hasMore) {
+      if (turnOn) {
+        const l = turnLine(r, agents, job, now)
+        rows.push({
+          scope: 'tp:turn',
+          node: (
+            <Button key="bar" plain onPress={() => update($, expandedA, x => !x)} hover={{ scope: 'tp:turn' }}>
+              <Text color={l.color} bold>{l.glyph} </Text>
+              <Text color={l.color}>{l.bar}</Text>
+              <Text tabular wrap="truncate-end">{l.text}</Text>
+              <Text dimColor> {expanded ? '▴' : '▾'}</Text>
+            </Button>
+          ),
+          tip: turnTip(r, agents, job, now, expanded),
+        })
+      } else if (last) {
+        rows.push({ scope: 'tp:last', node: lineRow(el, 'last', last.line, null, 'tp:last'), tip: lastTip(last) })
+        last.plan.forEach((p, i) => rows.push({
+          scope: `tp:lp${i}`,
+          node: <Box key={`lp-${i}`} paddingLeft={2}>{planRows(el, [p])}</Box>,
+          tip: [`Task ${i + 1} of ${last.plan.length}: ${planWord(p.status)}`, p.content],
+        }))
+      }
+      mine.forEach((b, i) => {
+        const scope = `tp:s${i}`
+        rows.push({ scope, node: lineRow(el, `status-${b.file}`, statusLine(b, now), null, scope), tip: barTip(b, now, null) })
+      })
+      pinnedTurns.forEach((p, i) => {
+        const scope = `tp:pt${i}`
+        rows.push({
+          scope,
+          node: lineRow(el, `pin-turn-${p.session}`, p.turn!, p.title, scope),
+          tip: [`${p.title}: its current turn, pinned here`, p.turn!.text, `Started ${clock12(p.turn!.startedAt)}`, 'Unpin it in the side pane →'],
+        })
+      })
+      pinnedBars.forEach((b, i) => {
+        const scope = `tp:pb${i}`
+        rows.push({
+          scope,
+          node: lineRow(el, `pin-bar-${b.file}`, statusLine(b, now), titleOf(b.session), scope),
+          tip: [...barTip(b, now, titleOf(b.session)), 'Unpin it in the side pane →'],
+        })
+      })
+      // during a turn the bar's own ▾ opens the task list and helpers; between turns they are listed
+      if (turnOn && expanded) {
+        (r?.plan ?? []).forEach((p, i) => rows.push({
+          scope: `tp:p${i}`,
+          node: <Box key={`p-${i}`} paddingLeft={2}>{planRows(el, [p])}</Box>,
+          tip: [`Task ${i + 1} of ${r!.plan.length}: ${planWord(p.status)}`, p.content],
+        }))
+        if (!agents.length) rows.push({ scope: 'tp:noag', node: <Text key="noag" dimColor>No subagents this turn.</Text>, tip: [] })
+      }
+      if (agents.length && (expanded || !turnOn)) {
+        agents.forEach((a, i) => rows.push({
+          scope: `tp:a${i}`,
+          node: <Box key={`a-${a.id}`} flexDirection="column">{agentRows(el, [a], now)}</Box>,
+          tip: agentTip(a, now),
+        }))
+        rows.push({
+          scope: 'tp:job',
+          node: <Text key="job" bold hover={{ scope: 'tp:job' }}>{jobLine(agents, job, now)}</Text>,
+          tip: ['Every helper this job started, finished or still running.', 'Cost shares the session cost out by token weight: an estimate.'],
+        })
+      }
+      if (others) {
+        rows.push({
+          scope: 'tp:others',
+          node: <Text key="others" dimColor hover={{ scope: 'tp:others' }}>{others} other session{others === 1 ? '' : 's'} working</Text>,
+          tip: [...working.slice(0, 4).map(p => `${p.title}: ${clip(p.turn!.text, 50)}`), 'Open the side pane → to see or pin them'],
+        })
+      }
+    }
+
+    // the ctx line, always last, with the box's one toggle at its right end
+    rows.push({
+      scope: 'tp:ctx',
+      node: segs.length ? (
+        <Text key="ctx" dimColor wrap="truncate-end" hover={{ scope: 'tp:ctx' }}>
+          {segs.map((s, i) => (
+            <Text key={`u-${i}`} color={s.color} dimColor={!s.color}>
+              {i ? ' · ' : ''}{s.text}
+            </Text>
+          ))}
+        </Text>
+      ) : (
+        <Text key="ctx" dimColor>{turnOn ? 'working…' : ''}</Text>
+      ),
+      tip: usage ? usageTip(usage, now) : [],
+      right: hasMore ? (
+        <Box key="toggle-wrap">
+          <Button key="toggle" plain onPress={() => update($, openA, x => !x)} hover={{ scope: 'tp:toggle' }}>
+            <Text dimColor> {open ? '▴' : '▾'}</Text>
+          </Button>
+          {card(el, 'tp:toggle', [
+            open ? 'Fold the box to this line' : turnOn ? 'Open the box: the turn as it runs' : 'Open the box: the last turn and its bars',
+            'Each turn opens it; a new failure opens it too',
+          ], false)}
+        </Box>
+      ) : null,
+    })
+    // the side pane, from the top right of the open box only
+    if (open && hasMore) {
+      rows[0]!.right = (
+        <Box key="pane-wrap">
+          <Button key="pane" plain onPress={() => openPane($)} hover={{ scope: 'tp:pane' }}>
+            <Text dimColor> →</Text>
+          </Button>
+          {card(el, 'tp:pane', [
+            'Open the side pane',
+            "Every session's turn, tasks and script bars; Pin to box",
+          ], true)}
         </Box>
       )
     }
 
-    const { glyph, color, bar, text } = turnLine(r, agents, job, now)
-    const toggle = () => update($, expandedA, x => !x)
+    const n = rows.length
+    const drawn = rows.map((row, i) => (
+      <Box key={`row-${row.scope}`} flexDirection="row" justifyContent="space-between">
+        {row.node as never}
+        {row.right as never}
+        {card(el, row.scope, row.tip, i < n / 2)}
+      </Box>
+    ))
+    // folded: the ctx line alone, borderless
+    if (!open || !hasMore) return <Box paddingX={1} flexDirection="column">{drawn}</Box>
 
+    const tone: Tone = turnOn
+      ? failed ? 'red' : turnLine(r, agents, job, now).color
+      : failed ? 'red'
+      : shown.some(b => b.state === 'running') || pinnedTurns.length ? 'cyan'
+      : shown.some(b => b.state === 'waiting') ? 'yellow'
+      : last?.line.color ?? 'green'
     return (
-      <Box flexDirection="column" borderStyle="round" borderColor={failed ? 'red' : color} paddingX={1}>
-        <Button key="bar" plain onPress={toggle}>
-          <Text color={color} bold>{glyph} </Text>
-          <Text color={color}>{bar}</Text>
-          <Text tabular wrap="truncate-end">{text}</Text>
-          <Text dimColor> {expanded ? '▴' : '▾'}</Text>
-        </Button>
-        {statusRows}
-        {expanded && (
-          <Box key="detail" flexDirection="column" marginTop={1}>
-            {planRows(el, r?.plan ?? [])}
-            {agents.length > 0 ? agentRows(el, agents, now) : <Text dimColor>No subagents this turn.</Text>}
-            <Box marginTop={1} justifyContent="space-between">
-              <Text bold>{agents.length > 0 ? jobLine(agents, job, now) : ''}</Text>
-              <Button key="pane" label="Open in pane ⇥" onPress={() => openPane($)} />
-            </Box>
-          </Box>
-        )}
-        {usageRow}
+      <Box flexDirection="column" borderStyle="round" borderColor={tone} paddingX={1}>
+        {drawn}
       </Box>
     )
   })

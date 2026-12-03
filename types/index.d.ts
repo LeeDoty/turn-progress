@@ -79,7 +79,7 @@ export type Peer = {
 }
 
 // a finished turn as the box keeps it: its summary row, task list and script bars
-export type Last = { line: Line; plan: PlanItem[]; bars: StatusBar[]; endedAt: number }
+export type Last = { line: Line; plan: PlanItem[]; bars: StatusBar[]; startedAt: number; endedAt: number }
 
 declare module 'claude-code' {
   interface PluginState {

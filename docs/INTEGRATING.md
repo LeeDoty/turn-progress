@@ -76,7 +76,7 @@ Claude Code gives every command it runs the variable `CLAUDE_CODE_SESSION_ID`. A
 
 A program started outside Claude Code, such as a scheduled task or a command you type in your own terminal, has no session id. Its bar is unstamped and shows in every open session. All four helpers do this for you.
 
-Every bar, stamped or not, is listed in the side pane (**Open in pane ⇥**) under the session that wrote it, or under **Outside Claude Code**. From there **Pin to box** brings another session's bar into this session's box.
+Every bar, stamped or not, is listed in the side pane (`→` at the top right of the open box) under the session that wrote it, or under **Outside Claude Code**. From there **Pin to box** brings another session's bar into this session's box.
 
 ### How each state is drawn
 
@@ -205,7 +205,7 @@ Set `CLAUDE_STATUS_DIR=off` in the test environment so tests that exercise your 
 
 ### Subagents
 
-Nothing to do. Subagents are tracked as they start and finish. The main bar shows `agents 2/3`. Clicking the bar lists each helper with its status, duration, tokens and approximate cost, and **Open in pane ⇥** moves that list to the side pane, where it stays after the turn ends.
+Nothing to do. Subagents are tracked as they start and finish. The main bar shows `agents 2/3`. Clicking the bar lists each helper with its status, duration, tokens and approximate cost. `→`, at the top right of the open box, shows the same list in the side pane, where it stays after the turn ends.
 
 ---
 
