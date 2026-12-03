@@ -49,9 +49,18 @@ def slug(name):
     return re.sub(r"-{2,}", "-", s).strip("-.")[:80] or "progress"
 
 
+def session():
+    """The Claude Code session this runs under, or None outside Claude Code.
+    A stamped bar shows only in that session's box; an unstamped one in all."""
+    return os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip() or None
+
+
 def path_for(name):
     d = status_dir()
-    return d / f"{slug(name)}.json" if d else None
+    if not d:
+        return None
+    sid = re.sub(r"[^a-z0-9]", "", (session() or "").lower())[:8]
+    return d / (f"{slug(name)}.{sid}.json" if sid else f"{slug(name)}.json")
 
 
 def read(name):
@@ -67,6 +76,8 @@ def write(record):
     if not p:
         return
     record["updatedAt"] = now_ms()
+    if session():
+        record["session"] = session()
     # the temp name starts with "." so the mod never reads a half-written file
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     try:

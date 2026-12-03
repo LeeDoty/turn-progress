@@ -73,6 +73,42 @@ test('a stale running bar, a long-done bar and junk files are not drawn', async 
   await ui.unmount()
 })
 
+test("a bar stamped with another session's id stays in that session's box", async ($, on) => {
+  on('session.id', () => ({ value: 'aaaa1111-mine' }))
+  await start($, on, {
+    'mine.aaaa1111.json': bar({ name: 'tests mine', session: 'aaaa1111-mine' }),
+    'theirs.bbbb2222.json': bar({ name: 'tests theirs', session: 'bbbb2222-other' }),
+    'shared.json': bar({ name: 'export pdfs' }),
+  })
+  const ui = await $.ui.mount(BAND)
+  expect(await ui.find({ type: 'Text', text: /tests mine/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /export pdfs/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /tests theirs/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('✕ hides a bar through its updates, and its next run shows it again', async ($, on) => {
+  const map: Record<string, unknown> = {
+    'p.json': bar({ name: 'tests publish', state: 'fail', detail: '1 failure' }),
+    'k.json': bar({ name: 'keep me' }),
+  }
+  const clock = await start($, on, map)
+  const ui = await $.ui.mount(BAND)
+  expect(await ui.find({ type: 'Text', text: /tests publish/ })).toBeDefined()
+  await ui.press({ key: 'x-status-p.json' })
+  expect(await ui.find({ type: 'Text', text: /tests publish/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /keep me/ })).toBeDefined()
+  // the same run updating again stays hidden
+  map['p.json'] = bar({ name: 'tests publish', state: 'fail', detail: 'still', updatedAt: T0 + 2000 })
+  await clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /tests publish/ })).toBeUndefined()
+  // a new run (a new startedAt) is drawn again
+  map['p.json'] = bar({ name: 'tests publish', done: 1, startedAt: T0 + 3000, paceAt: T0 + 3000, updatedAt: T0 + 4000 })
+  await clock.advance(2000)
+  expect(await ui.find({ type: 'Text', text: /tests publish · 1\/10/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('CLAUDE_STATUS_DIR=off draws nothing', async ($, on) => {
   await start($, on, { 'r.json': bar({}) }, { CLAUDE_STATUS_DIR: 'off' })
   const ui = await $.ui.mount(BAND)

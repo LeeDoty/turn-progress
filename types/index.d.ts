@@ -45,6 +45,8 @@ export type StatusBar = {
   paceDone: number
   paceAt: number
   resetAt: number | null
+  // the Claude Code session that wrote it (CLAUDE_CODE_SESSION_ID); null = every session's
+  session: string | null
 }
 
 // one rate-limit window as the last response reported it
@@ -60,6 +62,22 @@ export type UsageInfo = {
   alerted: string[]
 }
 
+// a rendered progress row: what the box draws for a turn or a script bar
+export type Line = { glyph: string; color: 'cyan' | 'yellow' | 'green' | 'red'; bar: string; text: string }
+
+// what each interactive session publishes to <status dir>/sessions/<id>.json,
+// so every other session's pane can list it
+export type Peer = {
+  session: string
+  title: string
+  cwd: string
+  updatedAt: number
+  ended: boolean
+  // null between turns
+  turn: (Line & { startedAt: number }) | null
+  plan: PlanItem[]
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'turn-progress': {
@@ -70,6 +88,16 @@ declare module 'claude-code' {
       job: Shaped<Job | null>
       expanded: boolean
       status: Shaped<StatusBar[]>
+      // bars hidden with ✕: file -> the startedAt of the run that was hidden
+      hidden: Record<string, number>
+      // this session's id, as status files are stamped with it
+      me: string | null
+      // other sessions, from their published files
+      peers: Shaped<Peer[]>
+      // pane sections the person opened or closed: session id ('' = outside) -> open
+      paneOpen: Record<string, boolean>
+      // other sessions' rows pinned into this box: 'bar:<file>' or 'turn:<session id>'
+      pins: string[]
     }
   }
 }

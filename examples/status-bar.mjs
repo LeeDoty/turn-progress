@@ -25,15 +25,24 @@ export function slug(name) {
   return s.replace(/^[-.]+|[-.]+$/g, '').slice(0, 80) || 'progress'
 }
 
+// The Claude Code session this runs under, or null outside Claude Code.
+// A stamped bar shows only in that session's box; an unstamped one in all.
+export function session() {
+  return (process.env.CLAUDE_CODE_SESSION_ID ?? '').trim() || null
+}
+
 export function write(record) {
   const dir = statusDir()
   if (!dir) return
-  const file = join(dir, `${slug(record.name)}.json`)
+  const sid = session()
+  const tag = (sid ?? '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)
+  const base = tag ? `${slug(record.name)}.${tag}.json` : `${slug(record.name)}.json`
+  const file = join(dir, base)
   // the temp name starts with "." so the mod never reads a half-written file
-  const tmp = join(dir, `.${slug(record.name)}.json.${process.pid}.tmp`)
+  const tmp = join(dir, `.${base}.${process.pid}.tmp`)
   try {
     mkdirSync(dir, { recursive: true })
-    writeFileSync(tmp, JSON.stringify({ ...record, updatedAt: Date.now() }), 'utf8')
+    writeFileSync(tmp, JSON.stringify({ ...record, ...(sid && { session: sid }), updatedAt: Date.now() }), 'utf8')
     renameSync(tmp, file)
   } catch {
     try { rmSync(tmp, { force: true }) } catch {}

@@ -23,13 +23,18 @@ status_bar() {
   local slug
   slug=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/-{2,}/-/g; s/^[-.]+//; s/[-.]+$//' | cut -c1-80)
   [ -n "$slug" ] || slug=progress
+  # under Claude Code, stamp the session: the bar then shows only in that session's box
+  local sid=${CLAUDE_CODE_SESSION_ID:-} tag sess=''
+  tag=$(printf '%s' "$sid" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9' | cut -c1-8)
+  [ -n "$tag" ] && slug="$slug.$tag"
+  [ -n "$sid" ] && sess=",\"session\":$(_sb_json "$sid")"
   local reset=null
   [ -n "$reset_in" ] && reset=$(( now + reset_in * 1000 ))
   mkdir -p "$dir" 2>/dev/null || return 0
   local tmp="$dir/.$slug.json.$$.tmp"
-  printf '{"name":%s,"state":"%s","done":%s,"total":%s,"detail":%s,"startedAt":%s,"updatedAt":%s,"paceDone":0,"paceAt":%s,"resetAt":%s}' \
+  printf '{"name":%s,"state":"%s","done":%s,"total":%s,"detail":%s,"startedAt":%s,"updatedAt":%s,"paceDone":0,"paceAt":%s,"resetAt":%s%s}' \
     "$(_sb_json "$name")" "$state" "$done" "$total" "$(_sb_json "$detail")" \
-    "$_SB_STARTED" "$now" "$_SB_STARTED" "$reset" > "$tmp" 2>/dev/null \
+    "$_SB_STARTED" "$now" "$_SB_STARTED" "$reset" "$sess" > "$tmp" 2>/dev/null \
     && mv -f "$tmp" "$dir/$slug.json" 2>/dev/null || rm -f "$tmp" 2>/dev/null
   return 0
 }

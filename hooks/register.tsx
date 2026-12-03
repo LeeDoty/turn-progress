@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { ElementTable, EngineInterface, Register } from 'claude-code'
 
-import type { AgentRow, Count, Job, PlanItem, RateRow, Run, StatusBar, StatusState, UsageInfo } from '../types'
+import type { AgentRow, Count, Job, Line, Peer, PlanItem, RateRow, Run, StatusBar, StatusState, UsageInfo } from '../types'
 
 // shape tags: bump when a stored value's fields change, so an older one is declined
 const runA = atom({ plugin: 'turn-progress', key: 'run' } as const, null, { shape: 'run-3' })
@@ -9,8 +9,14 @@ const nowA = atom({ plugin: 'turn-progress', key: 'now' } as const, 0)
 const agentsA = atom({ plugin: 'turn-progress', key: 'agents' } as const, [], { shape: 'agents-1' })
 const jobA = atom({ plugin: 'turn-progress', key: 'job' } as const, null, { shape: 'job-1' })
 const expandedA = atom({ plugin: 'turn-progress', key: 'expanded' } as const, false)
-const statusA = atom({ plugin: 'turn-progress', key: 'status' } as const, [], { shape: 'status-1' })
+const statusA = atom({ plugin: 'turn-progress', key: 'status' } as const, [], { shape: 'status-2' })
+// a bar hidden with ✕ stays hidden until its writer starts a new run (a new startedAt)
+const hiddenA = atom({ plugin: 'turn-progress', key: 'hidden' } as const, {} as Record<string, number>)
 const usageA = atom({ plugin: 'turn-progress', key: 'usage' } as const, null, { shape: 'usage-1' })
+const meA = atom({ plugin: 'turn-progress', key: 'me' } as const, null as string | null)
+const peersA = atom({ plugin: 'turn-progress', key: 'peers' } as const, [], { shape: 'peers-1' })
+const paneOpenA = atom({ plugin: 'turn-progress', key: 'paneOpen' } as const, {} as Record<string, boolean>)
+const pinsA = atom({ plugin: 'turn-progress', key: 'pins' } as const, [] as string[])
 
 // ---- usage (context, compaction point, rate limits, cache warmth) ----
 const WARN = 80
@@ -227,8 +233,11 @@ function stopTicker(): void {
 }
 
 // ---- status files: bars a SCRIPT reports (tools/progress.py) ----
-// Each named bar is one JSON file, <CLAUDE_STATUS_DIR or ~/.claude/turn-progress/status>/<slug>.json,
+// Each named bar is one JSON file in <CLAUDE_STATUS_DIR or ~/.claude/turn-progress/status>,
 // replaced atomically by its writer; polled every 2 s. CLAUDE_STATUS_DIR=off turns it off.
+// A writer running under Claude Code stamps `session` (CLAUDE_CODE_SESSION_ID) and puts
+// the id's first 8 characters in the file name, so two sessions' same-named bars never
+// share a file and each box shows only its own session's bars.
 const POLL_MS = 2000
 const RUN_FRESH_MS = 10 * 60_000 // a running bar not updated for this long is gone
 const DONE_SHOW_MS = 2 * 60_000
@@ -257,8 +266,12 @@ const barOf = (file: string, v: unknown): StatusBar | null => {
     paceDone: num(o.paceDone),
     paceAt: num(o.paceAt, startedAt),
     resetAt: typeof o.resetAt === 'number' ? o.resetAt : null,
+    session: typeof o.session === 'string' && o.session.trim() ? o.session.trim() : null,
   }
 }
+// a bar stamped with a session belongs to that session's box only; an unstamped
+// bar (a program started outside Claude Code) shows in every session
+const isMine = (b: StatusBar, me: string | null): boolean => !b.session || !me || b.session === me
 const isShown = (b: StatusBar, now: number): boolean => {
   const age = now - b.updatedAt
   switch (b.state) {
@@ -309,9 +322,104 @@ const statusLine = (b: StatusBar, now: number): { glyph: string; color: Tone; ba
   return { glyph: stalled ? '⏸' : '⟳', color: stalled ? 'yellow' : 'cyan', bar, text: bits.join(' · ') }
 }
 
+// the turn's own row, as the box draws it and as other sessions' panes are sent it
+const turnLine = (r: Run | null, agents: AgentRow[], job: Job | null, now: number): Line => {
+  // the longest-running tool, if any: while one runs the turn is working, not stalled
+  const open = r?.inFlight ?? []
+  const longest = open.reduce<(typeof open)[number] | null>((a, t) => (a && a.since <= t.since ? a : t), null)
+  const toolMs = longest ? now - longest.since : 0
+  const stalled = r ? (longest ? toolMs >= TOOL_STALL_MS : now - r.lastEventAt >= STALL_MS) : false
+  const color = r?.failedStep ? 'red' : stalled ? 'yellow' : 'cyan'
+  const glyph = r?.failedStep ? '✗' : stalled ? '⏸' : '⟳'
+  const bits: string[] = []
+  let bar = ''
+  if (r) {
+    const done = r.plan.filter(p => p.status === 'completed').length
+    const c = r.count
+    const frac = c && c.total > 0 ? Math.min(1, c.done / c.total) : r.plan.length ? done / r.plan.length : null
+    const filled = frac === null ? 0 : Math.round(frac * 10)
+    bar = frac === null ? '' : `${'█'.repeat(filled)}${'░'.repeat(10 - filled)} `
+    bits.push(fmt(now - r.startedAt))
+    const left = eta(r, now)
+    if (left) bits.push(`${left} left`)
+    if (r.failedStep) bits.push(`✗ ${r.failedStep}`)
+    else if (longest && toolMs >= STALL_MS) bits.push(`${longest.tool} running ${fmt(toolMs)}`)
+    else if (stalled) bits.push(`${fmt(now - r.lastEventAt)} idle`)
+    bits.push(clip(r.step, 56))
+    if (c && c.total > 0) bits.push(`${c.name} ${k(c.done)}/${k(c.total)}`)
+    else if (r.plan.length) bits.push(`${done}/${r.plan.length}`)
+  } else if (job) {
+    bits.push(fmt(now - job.startedAt), 'helpers still working')
+  }
+  if (agents.length) {
+    const fin = agents.filter(a => a.status !== 'running').length
+    const failed = agents.filter(a => a.status === 'failed').length
+    bits.push(`agents ${fin}/${agents.length}${failed ? ` (${failed}✗)` : ''}`)
+  }
+  if (r?.tokens) bits.push(`${k(r.tokens)} tok`)
+  if (r && r.usd !== null && r.usd0 !== null && r.usd > r.usd0) bits.push(usdOf(r.usd - r.usd0))
+  return { glyph, color, bar, text: bits.join(' · ') }
+}
+
+// ---- sessions: each interactive session publishes <status dir>/sessions/<id>.json ----
+// The mod's only write. A peer not heard from for PEER_LIVE_MS has closed (or hung):
+// its turn row goes, its title stays to label any script bars it left behind.
+const PEER_LIVE_MS = 60_000
+const HEARTBEAT_MS = 15_000
+const TITLE_EVERY_MS = 30_000
+const TITLE_TAIL = 512 * 1024
+const isLive = (p: Peer, now: number): boolean => !p.ended && now - p.updatedAt < PEER_LIVE_MS
+const short = (sid: string): string => sid.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8)
+const fallbackTitle = (cwd: string, sid: string): string => {
+  const base = cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'session'
+  return `${base} · ${short(sid)}`
+}
+const peerOf = (v: unknown): Peer | null => {
+  if (!v || typeof v !== 'object') return null
+  const o = v as Record<string, unknown>
+  if (typeof o.session !== 'string' || !o.session) return null
+  const t = o.turn as Record<string, unknown> | null | undefined
+  const turn = t && typeof t === 'object' && typeof t.text === 'string'
+    ? {
+        glyph: String(t.glyph ?? '⟳'),
+        color: (['cyan', 'yellow', 'green', 'red'] as const).find(c => c === t.color) ?? 'cyan',
+        bar: typeof t.bar === 'string' ? t.bar : '',
+        text: t.text,
+        startedAt: num(t.startedAt),
+      }
+    : null
+  const plan = Array.isArray(o.plan)
+    ? (o.plan as unknown[]).flatMap(x =>
+        x && typeof x === 'object' && typeof (x as PlanItem).content === 'string'
+          ? [{ content: (x as PlanItem).content, status: String((x as PlanItem).status) }]
+          : [],
+      )
+    : []
+  const cwd = typeof o.cwd === 'string' ? o.cwd : ''
+  return {
+    session: o.session,
+    title: typeof o.title === 'string' && o.title.trim() ? o.title.trim() : fallbackTitle(cwd, o.session),
+    cwd,
+    updatedAt: num(o.updatedAt),
+    ended: o.ended === true,
+    turn,
+    plan,
+  }
+}
+
 let poller: { cancel: () => void } | null = null
 let polling = false
 let lastSeen = '[]'
+let lastPeers = '[]'
+// the session file this one last wrote, and when; and its title, re-read now and then
+let lastPublished = ''
+let publishedAt = 0
+let title: string | null = null
+let titleAt = 0
+let interactive = true
+// a peer file caught mid-write keeps its last good reading
+const peerCache = new Map<string, Peer>()
+
 async function statusDir($: EngineInterface): Promise<string | null> {
   const set = (await $.env.get('CLAUDE_STATUS_DIR').catch(() => undefined))?.trim()
   if (set && set.toLowerCase() === 'off') return null
@@ -321,12 +429,81 @@ async function statusDir($: EngineInterface): Promise<string | null> {
     (await $.env.get('USERPROFILE').catch(() => undefined)) ?? (await $.env.get('HOME').catch(() => undefined))
   return home ? `${home.replace(/[\\/]+$/, '')}/.claude/turn-progress/status` : null
 }
+
+// the title the app shows: the last custom-title (or ai-title) row in this session's transcript
+async function readTitle($: EngineInterface): Promise<string | null> {
+  const path = (await $.session.info().catch(() => null))?.transcriptPath
+  if (!path) return null
+  const size = (await $.fs.stat(path).catch(() => null))?.size ?? 0
+  const offset = Math.max(0, size - TITLE_TAIL)
+  const text = await $.fs.read(path, { offset, length: size - offset }).catch(() => null)
+  if (typeof text !== 'string') return null
+  let found: string | null = null
+  for (const m of text.matchAll(/"(?:customTitle|aiTitle)":"((?:[^"\\]|\\.)*)"/g)) found = m[1] ?? found
+  if (found === null) return null
+  try {
+    return clip(JSON.parse(`"${found}"`) as string, 60) || null
+  } catch {
+    return null
+  }
+}
+
+async function publish($: EngineInterface, dir: string, me: string, now: number, ended = false): Promise<void> {
+  if (!interactive) return
+  if (now - titleAt >= TITLE_EVERY_MS || title === null) {
+    titleAt = now
+    title = (await readTitle($)) ?? title
+  }
+  const cwd = (await $.session.cwd().catch(() => '')) || ''
+  const r = await read($, runA)
+  const agents = await read($, agentsA)
+  const job = await read($, jobA)
+  const busy = !!r || agents.some(a => a.status === 'running')
+  const body = {
+    session: me,
+    title: title ?? fallbackTitle(cwd, me),
+    cwd,
+    ended,
+    turn: busy && !ended ? { ...turnLine(r, agents, job, now), startedAt: r?.startedAt ?? job?.startedAt ?? now } : null,
+    plan: r?.plan ?? [],
+  }
+  const same = JSON.stringify(body)
+  if (same === lastPublished && now - publishedAt < HEARTBEAT_MS) return
+  lastPublished = same
+  publishedAt = now
+  await $.fs.write(`${dir}/sessions/${me}.json`, JSON.stringify({ ...body, updatedAt: now })).catch(() => undefined)
+}
+
+async function readPeers($: EngineInterface, dir: string, me: string | null, now: number): Promise<Peer[]> {
+  const entries = await $.fs.list(`${dir}/sessions`).catch(() => [])
+  const peers: Peer[] = []
+  for (const f of entries) {
+    if (f.kind !== 'file' || !f.name.endsWith('.json') || f.name.startsWith('.')) continue
+    if (f.mtimeMs && now - f.mtimeMs > WAIT_MAX_MS) continue
+    const text = await $.fs.read(`${dir}/sessions/${f.name}`).catch(() => null)
+    let p: Peer | null = null
+    try {
+      p = typeof text === 'string' ? peerOf(JSON.parse(text)) : null
+    } catch {
+      p = null
+    }
+    p = p ?? peerCache.get(f.name) ?? null
+    if (!p || p.session === me) continue
+    peerCache.set(f.name, p)
+    peers.push(p)
+  }
+  return peers.sort((a, b) => b.updatedAt - a.updatedAt || a.session.localeCompare(b.session))
+}
+
 async function pollStatus($: EngineInterface): Promise<void> {
   if (polling) return
   polling = true
   try {
     const dir = await statusDir($)
     const now = await $.clock.now()
+    // read every poll: a /clear or a resume goes on under a new id
+    const me = (await $.session.id().catch(() => null)) || null
+    if ((await read($, meA)) !== me) await update($, meA, () => me)
     const entries = dir ? await $.fs.list(dir).catch(() => []) : []
     const bars: StatusBar[] = []
     for (const f of entries) {
@@ -340,6 +517,7 @@ async function pollStatus($: EngineInterface): Promise<void> {
       } catch {
         continue
       }
+      // every session's bars are kept: the box shows its own, the pane all of them
       const b = barOf(f.name, parsed)
       if (b && isShown(b, now)) bars.push(b)
     }
@@ -349,7 +527,14 @@ async function pollStatus($: EngineInterface): Promise<void> {
       lastSeen = seen
       await update($, statusA, () => bars)
     }
-    if (bars.length) await update($, nowA, () => now)
+    const peers = dir ? await readPeers($, dir, me, now) : []
+    const seenPeers = JSON.stringify(peers)
+    if (seenPeers !== lastPeers) {
+      lastPeers = seenPeers
+      await update($, peersA, () => peers)
+    }
+    if (bars.length || peers.some(p => isLive(p, now) && p.turn)) await update($, nowA, () => now)
+    if (dir && me) await publish($, dir, me, now)
   } catch {
     // a status bar is decoration: never let it throw into the engine
   } finally {
@@ -362,6 +547,11 @@ function startPoller($: EngineInterface): void {
   poller = $.clock.every(POLL_MS, () => void pollStatus($))
 }
 
+async function openPane($: EngineInterface): Promise<void> {
+  await $.ui.open({ id: PANE, title: 'Progress · all sessions' })
+  await update($, expandedA, () => false)
+}
+
 export const register: Register = on => {
   let lastUsd: number | null = null
   // price weight accrued per stream (main loop or agentId) since the last cost reading;
@@ -371,6 +561,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const xs = ratiosOf(await $.store.get(CALIB_KEY).catch(() => null))
     factor = xs.length >= 3 ? median(xs) : null
+    // a headless run (claude -p, a scripted child) has no box to share: it publishes nothing
+    interactive = e.isInteractive !== false
     startPoller($)
     // a slow clock so the idle usage line's cache countdown moves between turns
     $.clock.every(30_000, () => {
@@ -384,6 +576,17 @@ export const register: Register = on => {
         window: first.context.window,
         rates: ratesOf(first.rateLimits),
       })).catch(() => undefined)
+    }
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    // other panes drop this session's turn row at once instead of after a minute
+    const dir = await statusDir($).catch(() => null)
+    const now = await $.clock.now().catch(() => Date.now())
+    if (dir && e.sessionId) {
+      lastPublished = ''
+      await publish($, dir, e.sessionId, now, true).catch(() => undefined)
     }
     return next(e)
   })
@@ -673,15 +876,46 @@ export const register: Register = on => {
     return `Whole job: ${parts.join(', ')}`
   }
 
+  // one script-bar or turn row: glyph, bar, optional session label, text, and a ✕ at the right
+  const lineRow = (el: El, key: string, l: Line, label: string | null, onX: () => unknown, dim = false) => {
+    const { Box, Text, Button } = el
+    return (
+      <Box key={key} flexDirection="row" justifyContent="space-between">
+        <Text wrap="truncate-end" dimColor={dim}>
+          <Text color={dim ? undefined : l.color} bold>{l.glyph} </Text>
+          <Text color={dim ? undefined : l.color}>{l.bar}</Text>
+          {label && <Text dimColor>{clip(label, 28)} › </Text>}
+          <Text tabular>{l.text}</Text>
+        </Text>
+        <Button key={`x-${key}`} plain onPress={onX}>
+          <Text dimColor> ✕</Text>
+        </Button>
+      </Box>
+    )
+  }
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const r = await read($, runA)
     const agents = await read($, agentsA)
-    const status = await read($, statusA)
+    const hidden = await read($, hiddenA)
+    const allStatus = await read($, statusA)
+    const me = await read($, meA)
+    const peers = await read($, peersA)
+    const pins = await read($, pinsA)
     const running = agents.some(a => a.status === 'running')
     const usage = await read($, usageA)
     const now = Math.max(await read($, nowA), r?.lastEventAt ?? 0)
     const segs = usage ? usageSegs(usage, now) : []
-    if (!r && !running && !status.length && !segs.length) return next(e)
+    const titleOf = (sid: string | null) =>
+      sid ? peers.find(p => p.session === sid)?.title ?? `session ${short(sid)}` : 'outside Claude Code'
+
+    // this session's bars (✕ hides until the next run), then rows pinned from other sessions (✕ unpins)
+    const mine = allStatus.filter(b => isMine(b, me) && hidden[b.file] !== b.startedAt)
+    const pinnedBars = allStatus.filter(b => !isMine(b, me) && pins.includes(`bar:${b.file}`))
+    const pinnedTurns = peers.filter(p => pins.includes(`turn:${p.session}`) && isLive(p, now) && p.turn)
+    const shown = [...mine, ...pinnedBars]
+    const others = peers.filter(p => isLive(p, now) && p.turn).length
+    if (!r && !running && !shown.length && !pinnedTurns.length && !segs.length && !others) return next(e)
     const el = $.ui.resolve(e)
     const { Box, Text, Button } = el
     const expanded = await read($, expandedA)
@@ -695,79 +929,59 @@ export const register: Register = on => {
         ))}
       </Text>
     ) : null
+    const othersRow = others ? (
+      <Button key="others" plain onPress={() => openPane($)}>
+        <Text dimColor>{others} other session{others === 1 ? '' : 's'} working · open pane ⇥</Text>
+      </Button>
+    ) : null
+    const unpin = (key: string) => () => update($, pinsA, ps => ps.filter(x => x !== key))
+    const statusRows = [
+      ...mine.map(b =>
+        // keep only live bars' entries, so the map never outgrows the folder
+        lineRow(el, `status-${b.file}`, statusLine(b, now), null, () =>
+          update($, hiddenA, h => ({
+            ...Object.fromEntries(Object.entries(h).filter(([f]) => allStatus.some(s => s.file === f))),
+            [b.file]: b.startedAt,
+          })),
+        ),
+      ),
+      ...pinnedTurns.map(p => lineRow(el, `pin-turn-${p.session}`, p.turn!, p.title, unpin(`turn:${p.session}`))),
+      ...pinnedBars.map(b =>
+        lineRow(el, `pin-bar-${b.file}`, statusLine(b, now), titleOf(b.session), unpin(`bar:${b.file}`)),
+      ),
+    ]
     // idle with nothing but usage: the slim borderless line
-    if (!r && !running && !status.length) return <Box paddingX={1}>{usageRow}</Box>
-    const statusRows = status.map(b => {
-      const l = statusLine(b, now)
+    if (!r && !running && !statusRows.length) {
       return (
-        <Text key={`status-${b.file}`} wrap="truncate-end">
-          <Text color={l.color} bold>{l.glyph} </Text>
-          <Text color={l.color}>{l.bar}</Text>
-          <Text tabular>{l.text}</Text>
-        </Text>
+        <Box paddingX={1} flexDirection="column">
+          {usageRow}
+          {othersRow}
+        </Box>
       )
-    })
+    }
     if (!r && !running) {
-      const tone: Tone = status.some(b => b.state === 'fail') ? 'red'
-        : status.some(b => b.state === 'running') ? 'cyan'
-        : status.some(b => b.state === 'waiting') ? 'yellow'
+      const tone: Tone = shown.some(b => b.state === 'fail') ? 'red'
+        : shown.some(b => b.state === 'running') || pinnedTurns.length ? 'cyan'
+        : shown.some(b => b.state === 'waiting') ? 'yellow'
         : 'green'
       return (
         <Box flexDirection="column" borderStyle="round" borderColor={tone} paddingX={1}>
           {statusRows}
+          {othersRow}
           {usageRow}
         </Box>
       )
     }
 
-    // the longest-running tool, if any: while one runs the turn is working, not stalled
-    const open = r?.inFlight ?? []
-    const longest = open.reduce<(typeof open)[number] | null>((a, t) => (a && a.since <= t.since ? a : t), null)
-    const toolMs = longest ? now - longest.since : 0
-    const stalled = r ? (longest ? toolMs >= TOOL_STALL_MS : now - r.lastEventAt >= STALL_MS) : false
-    const color = r?.failedStep ? 'red' : stalled ? 'yellow' : 'cyan'
-    const glyph = r?.failedStep ? '✗' : stalled ? '⏸' : '⟳'
-
-    const bits: string[] = []
-    let bar = ''
-    if (r) {
-      const done = r.plan.filter(p => p.status === 'completed').length
-      const c = r.count
-      const frac = c && c.total > 0 ? Math.min(1, c.done / c.total) : r.plan.length ? done / r.plan.length : null
-      const filled = frac === null ? 0 : Math.round(frac * 10)
-      bar = frac === null ? '' : `${'█'.repeat(filled)}${'░'.repeat(10 - filled)} `
-      bits.push(fmt(now - r.startedAt))
-      const left = eta(r, now)
-      if (left) bits.push(`${left} left`)
-      if (r.failedStep) bits.push(`✗ ${r.failedStep}`)
-      else if (longest && toolMs >= STALL_MS) bits.push(`${longest.tool} running ${fmt(toolMs)}`)
-      else if (stalled) bits.push(`${fmt(now - r.lastEventAt)} idle`)
-      bits.push(clip(r.step, 56))
-      if (c && c.total > 0) bits.push(`${c.name} ${k(c.done)}/${k(c.total)}`)
-      else if (r.plan.length) bits.push(`${done}/${r.plan.length}`)
-    } else if (job) {
-      bits.push(fmt(now - job.startedAt), 'helpers still working')
-    }
-    if (agents.length) {
-      const fin = agents.filter(a => a.status !== 'running').length
-      const failed = agents.filter(a => a.status === 'failed').length
-      bits.push(`agents ${fin}/${agents.length}${failed ? ` (${failed}✗)` : ''}`)
-    }
-    if (r?.tokens) bits.push(`${k(r.tokens)} tok`)
-    if (r && r.usd !== null && r.usd0 !== null && r.usd > r.usd0) bits.push(usdOf(r.usd - r.usd0))
-
+    const { glyph, color, bar, text } = turnLine(r, agents, job, now)
     const toggle = () => update($, expandedA, x => !x)
-    const openPane = async () => {
-      await $.ui.open({ id: PANE, title: 'Turn progress' })
-      await update($, expandedA, () => false)
-    }
 
     return (
       <Box flexDirection="column" borderStyle="round" borderColor={color} paddingX={1}>
         <Button key="bar" plain onPress={toggle}>
           <Text color={color} bold>{glyph} </Text>
           <Text color={color}>{bar}</Text>
-          <Text tabular wrap="truncate-end">{bits.join(' · ')}</Text>
+          <Text tabular wrap="truncate-end">{text}</Text>
           <Text dimColor> {expanded ? '▴' : '▾'}</Text>
         </Button>
         {statusRows}
@@ -777,7 +991,7 @@ export const register: Register = on => {
             {agents.length > 0 ? agentRows(el, agents, now) : <Text dimColor>No subagents this turn.</Text>}
             <Box marginTop={1} justifyContent="space-between">
               <Text bold>{agents.length > 0 ? jobLine(agents, job, now) : ''}</Text>
-              <Button key="pane" label="Open in pane ⇥" onPress={openPane} />
+              <Button key="pane" label="Open in pane ⇥" onPress={() => openPane($)} />
             </Box>
           </Box>
         )}
@@ -786,31 +1000,162 @@ export const register: Register = on => {
     )
   })
 
+  // the pane: one section per session, this one first and open; others start closed
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const el = $.ui.resolve(e)
-    const { Box, Text } = el
+    const { Box, Text, Button } = el
     const agents = await read($, agentsA)
     const job = await read($, jobA)
     const r = await read($, runA)
+    const me = await read($, meA)
+    const peers = await read($, peersA)
+    const allStatus = await read($, statusA)
+    const hidden = await read($, hiddenA)
+    const pins = await read($, pinsA)
+    const paneOpen = await read($, paneOpenA)
     const now = Math.max(await read($, nowA), r?.lastEventAt ?? 0)
     const step = r?.plan.find(p => p.status === 'in_progress')?.content
     const done = r ? r.plan.filter(p => p.status === 'completed').length : 0
-    return (
-      <Box flexDirection="column" gap={1}>
-        {r && r.plan.length > 0 && (
-          <Box flexDirection="column">
-            <Text>
-              <Text color="green">{'█'.repeat(Math.round((done / r.plan.length) * 20))}</Text>
-              <Text dimColor>{'░'.repeat(20 - Math.round((done / r.plan.length) * 20))}</Text>
-              {` ${done} of ${r.plan.length} done`}
-            </Text>
-            {step && <Text dimColor>Now: {step}</Text>}
+
+    const isOpen = (sid: string) => paneOpen[sid] ?? sid === (me ?? '~me')
+    const toggle = (sid: string) => () => update($, paneOpenA, o => ({ ...o, [sid]: !isOpen(sid) }))
+    const togglePin = (key: string) => () =>
+      update($, pinsA, ps => (ps.includes(key) ? ps.filter(x => x !== key) : [...ps, key]))
+    const summary = (bars: StatusBar[], turn: Peer['turn'] | null): string => {
+      const n = (s: StatusState) => bars.filter(b => b.state === s).length
+      const parts: string[] = []
+      if (turn) parts.push(`working ${fmt(now - turn.startedAt)}`)
+      for (const [s, word] of [['running', 'running'], ['fail', 'failed'], ['waiting', 'waiting'], ['done', 'done']] as const) {
+        if (n(s)) parts.push(`${n(s)} ${word}`)
+      }
+      return parts.length ? parts.join(' · ') : 'idle'
+    }
+    const header = (sid: string, label: string, sum: string, tone?: Tone) => (
+      <Button key={`h-${sid || 'outside'}`} plain onPress={toggle(sid)}>
+        <Text bold color={tone}>{isOpen(sid) ? '▾' : '▸'} {label}</Text>
+        <Text dimColor>  {sum}</Text>
+      </Button>
+    )
+    const pinButton = (key: string) => (
+      <Button key={`pin-${key}`} label={pins.includes(key) ? 'Unpin' : 'Pin to box'} onPress={togglePin(key)} />
+    )
+    const barRow = (b: StatusBar, extra: unknown) => {
+      const l = statusLine(b, now)
+      const isHidden = hidden[b.file] === b.startedAt
+      return (
+        <Box key={`pb-${b.file}`} flexDirection="row" justifyContent="space-between">
+          <Text wrap="truncate-end" dimColor={isHidden}>
+            <Text color={isHidden ? undefined : l.color} bold>{l.glyph} </Text>
+            <Text color={isHidden ? undefined : l.color}>{l.bar}</Text>
+            <Text tabular>{l.text}</Text>
+            {isHidden && <Text> (hidden)</Text>}
+          </Text>
+          {extra as never}
+        </Box>
+      )
+    }
+
+    // this session
+    const myBars = allStatus.filter(b => b.session !== null && isMine(b, me))
+    const myTurn = r || agents.some(a => a.status === 'running')
+    const mySection = (
+      <Box key="s-me" flexDirection="column">
+        {header(me ?? '~me', `${title ?? 'This session'} (this session)`, summary(myBars, myTurn ? { ...turnLine(r, agents, job, now), startedAt: r?.startedAt ?? job?.startedAt ?? now } : null), 'cyan')}
+        {isOpen(me ?? '~me') && (
+          <Box flexDirection="column" gap={1} paddingLeft={2}>
+            {r && r.plan.length > 0 && (
+              <Box flexDirection="column">
+                <Text>
+                  <Text color="green">{'█'.repeat(Math.round((done / r.plan.length) * 20))}</Text>
+                  <Text dimColor>{'░'.repeat(20 - Math.round((done / r.plan.length) * 20))}</Text>
+                  {` ${done} of ${r.plan.length} done`}
+                </Text>
+                {step && <Text dimColor>Now: {step}</Text>}
+              </Box>
+            )}
+            {r && r.plan.length > 0 && <Box flexDirection="column">{planRows(el, r.plan)}</Box>}
+            {myBars.length > 0 && (
+              <Box flexDirection="column">
+                {myBars.map(b =>
+                  barRow(
+                    b,
+                    hidden[b.file] === b.startedAt ? (
+                      <Button
+                        key={`show-${b.file}`}
+                        label="Show"
+                        onPress={() => update($, hiddenA, h => Object.fromEntries(Object.entries(h).filter(([f]) => f !== b.file)))}
+                      />
+                    ) : null,
+                  ),
+                )}
+              </Box>
+            )}
+            {agents.length === 0 && <Text dimColor>No subagents in this job yet.</Text>}
+            {agentRows(el, agents, now)}
+            {agents.length > 0 && <Text bold>{jobLine(agents, job, now)}</Text>}
           </Box>
         )}
-        {r && r.plan.length > 0 && <Box flexDirection="column">{planRows(el, r.plan)}</Box>}
-        {agents.length === 0 && <Text dimColor>No subagents in this job yet.</Text>}
-        {agentRows(el, agents, now)}
-        {agents.length > 0 && <Text bold>{jobLine(agents, job, now)}</Text>}
+      </Box>
+    )
+
+    // other sessions: any with a live turn or a bar, most recently active first
+    const sids = new Set<string>()
+    for (const p of peers) if (isLive(p, now) && p.turn) sids.add(p.session)
+    for (const b of allStatus) if (b.session && !isMine(b, me)) sids.add(b.session)
+    const activity = (sid: string) =>
+      Math.max(
+        peers.find(p => p.session === sid && isLive(p, now))?.updatedAt ?? 0,
+        ...allStatus.filter(b => b.session === sid).map(b => b.updatedAt),
+      )
+    const otherSections = [...sids]
+      .sort((a, b) => activity(b) - activity(a) || a.localeCompare(b))
+      .map(sid => {
+        const p = peers.find(x => x.session === sid) ?? null
+        const turn = p && isLive(p, now) ? p.turn : null
+        const bars = allStatus.filter(b => b.session === sid)
+        const label = p?.title ?? `session ${short(sid)}`
+        return (
+          <Box key={`s-${sid}`} flexDirection="column">
+            {header(sid, label, summary(bars, turn))}
+            {isOpen(sid) && (
+              <Box flexDirection="column" paddingLeft={2}>
+                {turn && (
+                  <Box key="turn" flexDirection="row" justifyContent="space-between">
+                    <Text wrap="truncate-end">
+                      <Text color={turn.color} bold>{turn.glyph} </Text>
+                      <Text color={turn.color}>{turn.bar}</Text>
+                      <Text tabular>{turn.text}</Text>
+                    </Text>
+                    {pinButton(`turn:${sid}`)}
+                  </Box>
+                )}
+                {turn && p && p.plan.length > 0 && <Box flexDirection="column" paddingLeft={2}>{planRows(el, p.plan)}</Box>}
+                {bars.map(b => barRow(b, pinButton(`bar:${b.file}`)))}
+                {!turn && !bars.length && <Text dimColor>Nothing running.</Text>}
+              </Box>
+            )}
+          </Box>
+        )
+      })
+
+    // bars from programs started outside Claude Code: already in every box, so no pins
+    const outside = allStatus.filter(b => b.session === null)
+    const outsideSection = outside.length ? (
+      <Box key="s-outside" flexDirection="column">
+        {header('', 'Outside Claude Code', summary(outside, null))}
+        {isOpen('') && (
+          <Box flexDirection="column" paddingLeft={2}>
+            {outside.map(b => barRow(b, null))}
+          </Box>
+        )}
+      </Box>
+    ) : null
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        {mySection}
+        {otherSections}
+        {outsideSection}
       </Box>
     )
   })

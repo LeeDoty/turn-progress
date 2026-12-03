@@ -56,11 +56,17 @@ function Set-StatusBar {
     $r.state = $State
     if ($ResetInSeconds -ge 0) { $r.resetAt = $now + 1000 * $ResetInSeconds }
     $r.updatedAt = $now
+    # under Claude Code, stamp the session: the bar then shows only in that session's box
+    $sid = "$env:CLAUDE_CODE_SESSION_ID".Trim()
+    if ($sid) { $r.session = $sid }
 
     $dir = Get-StatusBarDir
     if (-not $dir) { return }
-    $file = Join-Path $dir ((Get-StatusBarSlug $Name) + '.json')
-    $tmp = Join-Path $dir ('.' + (Get-StatusBarSlug $Name) + ".json.$PID.tmp")
+    $tag = ($sid.ToLower() -replace '[^a-z0-9]', '')
+    if ($tag.Length -gt 8) { $tag = $tag.Substring(0, 8) }
+    $base = (Get-StatusBarSlug $Name) + $(if ($tag) { ".$tag" } else { '' }) + '.json'
+    $file = Join-Path $dir $base
+    $tmp = Join-Path $dir ".$base.$PID.tmp"
     try {
         [void][IO.Directory]::CreateDirectory($dir)
         [IO.File]::WriteAllText($tmp, ($r | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding $false))
